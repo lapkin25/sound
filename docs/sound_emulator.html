@@ -280,6 +280,70 @@ function createMachine(progRaw){
 }
 
 /* ================= ИМПОРТ ================= */
+function shapeOf(v){
+  if(v===null) return "null";
+  if(Array.isArray(v)) return "массив("+v.length+")";
+  if(typeof v==="object"){
+    const ks=Object.keys(v);
+    return "объект{"+ks.slice(0,8).join(", ")+"}";
+  }
+  return typeof v+" '"+String(v).slice(0,30)+"'";
+}
+function extractBody(v, name){
+  if(Array.isArray(v)) return {body:v};
+  if(typeof v==="string"){
+    const lines=v.split(/\r?\n/).filter(function(l){return l.trim();});
+    return {body:lines};
+  }
+  if(v&&typeof v==="object"){
+    for(const k of ["code","body","instrs","instructions","ops","prog"]){
+      if(Array.isArray(v[k])) return {body:v[k]};
+    }
+    for(const k of ["code","body","instrs","instructions","ops","prog","src","text"]){
+      if(typeof v[k]==="string") return {body:v[k]};
+    }
+    throw new Error("Секция '"+name+"': не найден массив инструкций внутри "+shapeOf(v)+" (ключи: "+Object.keys(v).join(", ")+")");
+  }
+  throw new Error("Секция '"+name+"': неожиданный тип "+shapeOf(v));
+}
+function sectionsToLines(fns, mainArr, entryName){
+  const lines=[];
+  const bodies={};
+  for(const k of Object.keys(fns)){
+    const ex=extractBody(fns[k], k);
+    let b=ex.body;
+    if(typeof b==="string") b=String(b).split(/\r?\n/).filter(function(l){return l.trim();});
+    bodies[k]=b;
+  }
+  let entry = (typeof entryName==="string" && entryName)? entryName : "main";
+  let mainBody = mainArr;
+  if(typeof mainBody==="string"){
+    const nm=mainBody;
+    if(bodies[nm]===undefined) throw new Error("main: имя '"+nm+"' не найдено в fns");
+    mainBody=bodies[nm];
+    if(typeof entryName!=="string"||!entryName) entry=nm;
+  }
+  if(mainBody===undefined && bodies[entry]!==undefined) mainBody=bodies[entry];
+  if(mainBody===undefined) mainBody=[];
+  if(!Array.isArray(mainBody)) throw new Error("Секция main: ожидался массив инструкций, получено: "+shapeOf(mainBody));
+  function emit(name, body){
+    lines.push(name+":");
+    for(const ins of body) lines.push(ins);
+  }
+  const done={};
+  emit(entry, mainBody);
+  done[entry]=true;
+  const mainIsRef = mainArr===undefined || typeof mainArr==="string";
+  for(const k of Object.keys(bodies)){
+    if(k===entry && mainIsRef) continue;
+    if(k==="main" && mainArr!==undefined && Array.isArray(mainArr)) continue;
+    if(done[k]) continue;
+    done[k]=true;
+    emit(k, bodies[k]);
+  }
+  return lines;
+}
+
 function detectImport(data){
   if(typeof data==="string"){
     let txt=data.replace(/^\ufeff/,"").replace(/^[\u200b\u200e\u200f]+/,"").trim();
@@ -321,6 +385,23 @@ function detectImport(data){
       if(Array.isArray(data[k])) return {type:"protocol", data:data[k]};
     }
     if("prog" in data) return detectImport(data.prog);
+    if("fns" in data){
+      const fns=data.fns;
+      if(fns&&typeof fns==="object"&&!Array.isArray(fns)){
+        const lines=sectionsToLines(fns, data.main, data.entry);
+        return {type:"program", data:normalizeProgram(lines)};
+      }
+      if(Array.isArray(fns)){
+        if(fns.length&&fns.every(function(f){return f&&typeof f==="object";})&&fns.every(function(f){return f.name||f.func||f.fn;})){
+          const fnsObj={};
+          for(const f of fns) fnsObj[f.name||f.func||f.fn]=f;
+          const lines=sectionsToLines(fnsObj, data.main, data.entry);
+          return {type:"program", data:normalizeProgram(lines)};
+        }
+        throw new Error("fns: массив из "+fns.length+" элементов, но у элементов нет имени (ожидалось name/func/fn)");
+      }
+      throw new Error("fns: не распознан — "+shapeOf(fns));
+    }
     const keys=Object.keys(data);
     const allArr=keys.length>0&&keys.every(function(k){return Array.isArray(data[k]);});
     if(allArr){
