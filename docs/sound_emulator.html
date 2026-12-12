@@ -111,7 +111,9 @@ function normalizeProgram(prog){
       if(!op) throw new Error("Инструкция без op: "+JSON.stringify(it));
       let a=it.args!==undefined? it.args : (it.arg!==undefined? [it.arg]:[]);
       if(!Array.isArray(a)) a=[a];
-      out.push({op:op, args:a});
+      const oi={op:op, args:a};
+      if(it.label!==undefined) oi.label=it.label;
+      out.push(oi);
       continue;
     }
     throw new Error("Плохая инструкция: "+JSON.stringify(it));
@@ -199,6 +201,7 @@ function createMachine(progRaw){
         } else {
           t.frames.pop();
           emit(ins.op,ins.args,t.tid,f.cid);
+          t.pc=f.ret;
         }
         break;
       }
@@ -302,7 +305,9 @@ function detectImport(data){
     });
     if(protoLike) return {type:"protocol", data:data};
     const instrLike=data.every(function(r){
-      return typeof r==="string"||(r&&typeof r==="object"&&("op" in r));
+      return typeof r==="string"
+        ||(Array.isArray(r)&&typeof r[0]==="string")
+        ||(r&&typeof r==="object"&&("op" in r));
     });
     if(instrLike) return {type:"program", data:normalizeProgram(data)};
     throw new Error("Массив смешанного вида: часть элементов — записи протокола, часть — инструкции");
@@ -461,11 +466,19 @@ function parseVFormula(toks){
     if(t.t==="num") return {k:"num", v:t.v};
     if(t.t==="atom") return {k:"atom", v:t.v};
     if(t.t==="id"){
-      if(t.v==="nth"){ expectOp("("); const L=parseTerm(); expectOp(","); const idx=parseTerm(); expectOp(")"); return {k:"nth", L:L, idx:idx}; }
-      if(t.v==="len"){ expectOp("("); const L=parseTerm(); expectOp(")"); return {k:"len", L:L}; }
-      if(t.v==="count"){ expectOp("("); const f=parseFormula(); expectOp(")"); return {k:"count", f:f}; }
-      if(t.v.indexOf(".")>=0){ const parts=t.v.split("."); return {k:"field", v:parts[0], f:parts.slice(1).join(".")}; }
-      return {k:"var", v:t.v};
+      if(t.v==="nth"||t.v==="len"||t.v==="count"){
+        if(t.v==="count") return {k:"count", f:parseFormula()};
+        if(t.v==="len") return {k:"len", L:parseTerm()};
+        const L=parseTerm();
+        if(peek()&&peek().t==="op"&&peek().v===",") next();
+        const idx=parseTerm();
+        return {k:"nth", L:L, idx:idx};
+      }
+    }
+    if(t.t==="op"&&t.v==="("){
+      const inner=parseFormula();
+      expectOp(")");
+      return inner;
     }
     if(t.t==="op"&&t.v==="["){
       const items=[];
@@ -505,14 +518,15 @@ function parseVFormula(toks){
         expectOp(")");
         return {k:"imp", a:a, b:b};
       }
-      if(h&&h.t==="id"&&(h.v==="and"||h.v==="or"||h.v==="not")){
+      if(h&&h.t==="id"&&(h.v==="nth"||h.v==="len"||h.v==="count")){
         next();
-        expectOp("(");
-        if(h.v==="not"){ const f=parseFormula(); expectOp(")"); return {k:"not", a:f}; }
-        const items=[parseFormula()];
-        while(peek()&&peek().t==="op"&&peek().v===","){ next(); items.push(parseFormula()); }
+        if(h.v==="count"){ const f=parseFormula(); expectOp(")"); return {k:"count", f:f}; }
+        if(h.v==="len"){ const L=parseTerm(); expectOp(")"); return {k:"len", L:L}; }
+        const L=parseTerm();
+        if(peek()&&peek().t==="op"&&peek().v===",") next();
+        const idx=parseTerm();
         expectOp(")");
-        return items.length===1? items[0] : {k:h.v, items:items};
+        return {k:"nth", L:L, idx:idx};
       }
       const inner=parseFormula();
       expectOp(")");
@@ -774,7 +788,7 @@ var VER_PRESETS={
   inv_nonneg:{title:"inv_nonneg", formula:"(=> (>= s.i 1) (and (>= s.tid 0) (>= s.cid 0)))"},
   inv_spawns:{title:"inv_spawns (SPAWN=2)", formula:"(= (count (= s.op SPAWN)) 2)"},
   inv_await:{title:"inv_await (режимы 0/1)", formula:"(=> (= s.op AWAIT) (or (= (nth s.args 1) 0) (= (nth s.args 1) 1)))"},
-  inv_link:{title:"inv_link (AWAIT→RESULT по cid)", formula:"(=> (and (= s.op AWAIT) (= (nth s.args 1) 1)) (exists r (and (= r.op RESULT) (= r.cid s.cid))))"},
+  inv_link:{title:"inv_link (AWAIT→RESULT по tid)", formula:"(=> (and (= s.op AWAIT) (= (nth s.args 1) 1)) (exists r (and (= r.op RESULT) (= (nth r.args 0) (nth s.args 0)))))"},
   inv_steps:{title:"inv_steps (22 записи)", formula:"(= (count (>= s.i 1)) 22)"},
   trap_v02:{title:"ловушка v0.2: (= s.args 0)", formula:"(= s.args 0)"}
 };
