@@ -128,17 +128,33 @@ function createMachine(progRaw){
     else code.push(ins);
   }
   for(const ins of code){
-    if(["JZ","JMP","CALL","SPAWN"].indexOf(ins.op)>=0){
-      const t=labels[ins.args[0]];
-      if(t===undefined) throw new Error("Метка не найдена: "+ins.args[0]);
-      ins.target=t;
+    if(ins.op==="JZ"||ins.op==="JMP"){
+      if(typeof ins.args[0]==="number"){ ins.target=ins.args[0]; }
+      else{
+        const t=labels[ins.args[0]];
+        if(t===undefined) throw new Error("Метка не найдена: "+ins.args[0]);
+        ins.target=t;
+      }
+    } else if(ins.op==="CALL"||ins.op==="SPAWN"){
+      if(Array.isArray(ins.args[0])){
+        ins.fnName=String(ins.args[0][0]);
+        ins.arity=Number(ins.args[0][1]);
+        const t=labels[ins.fnName];
+        if(t===undefined) throw new Error("Функция не найдена: "+ins.fnName);
+        ins.target=t; ins.bind=true;
+      } else {
+        const t=labels[ins.args[0]];
+        if(t===undefined) throw new Error("Метка не найдена: "+ins.args[0]);
+        ins.target=t; ins.bind=false;
+      }
     }
   }
   const records=[]; let cidCounter=0; let tidNext=1;
   const tasks=new Map();
   function newTask(tid,pc,stack,parentTid){
     const t={tid:tid, pc:pc, stack:stack.slice(), frames:[{ret:null,slots:{},cid:0}],
-             parked:null, done:false, hasResult:false, mailbox:null, parentTid:(parentTid===undefined?null:parentTid), V:0};
+             parked:null, done:false, hasResult:false, mailbox:null,
+             parentTid:(parentTid===undefined?null:parentTid), V:0, lastSpawned:null};
     tasks.set(tid,t); return t;
   }
   newTask(0, labels["main"]!==undefined? labels["main"]:0, []);
@@ -188,8 +204,14 @@ function createMachine(progRaw){
       case "CALL": {
         cidCounter++;
         const f={ret:t.pc, slots:{}, cid:cidCounter};
+        if(ins.bind){
+          const n=ins.arity;
+          if(t.stack.length<n) throw new Error("CALL "+ins.fnName+": на стеке "+t.stack.length+" аргументов из "+n);
+          const vals=t.stack.splice(t.stack.length-n,n);
+          for(let j=0;j<n;j++) f.slots[j]=vals[j];
+        }
         t.frames.push(f);
-        emit(ins.op,ins.args,t.tid,cidCounter);
+        emit(ins.op, ins.bind? [ins.fnName] : ins.args, t.tid, cidCounter);
         t.pc=ins.target;
         break;
       }
@@ -208,13 +230,23 @@ function createMachine(progRaw){
       case "SPAWN": {
         cidCounter++;
         const childTid=tidNext++;
-        const child=newTask(childTid, ins.target, t.stack.slice(), t.tid);
+        let bindVals=null;
+        if(ins.bind){
+          const n=ins.arity;
+          if(t.stack.length<n) throw new Error("SPAWN "+ins.fnName+": на стеке "+t.stack.length+" аргументов из "+n);
+          bindVals=t.stack.splice(t.stack.length-n,n);
+        }
+        const child=newTask(childTid, ins.target, bindVals? [] : t.stack.slice(), t.tid);
+        if(bindVals){ for(let j=0;j<bindVals.length;j++) child.frames[0].slots[j]=bindVals[j]; }
         child.frames[0].cid=cidCounter;
-        emit(ins.op,[ins.args[0],childTid],t.tid,cidCounter);
+        t.lastSpawned=childTid;
+        emit(ins.op, ins.bind? [ins.fnName, childTid] : [ins.args[0], childTid], t.tid, cidCounter);
         break;
       }
       case "AWAIT": {
-        const wtid=ins.args[0];
+        let wtid=ins.args[0];
+        if(wtid===null||wtid===undefined) wtid=t.lastSpawned;
+        if(wtid===null||wtid===undefined) throw new Error("AWAIT без tid и без последнего SPAWN (задача "+t.tid+")");
         const child=tasks.get(wtid);
         if(child===undefined) throw new Error("AWAIT по несуществующему tid "+wtid+" (задача "+t.tid+")");
         if(child.done){
@@ -269,6 +301,8 @@ function createMachine(progRaw){
     run();
     let value=tasks.get(0).V;
     for(const r of records) if(r.op==="RESULT"&&r.tid===0) value=r.args[1];
+    const m=tasks.get(0);
+    if(m.stack.length) value=m.stack[m.stack.length-1];
     return {value:value, records:records};
   }
   return {
@@ -306,6 +340,36 @@ function extractBody(v, name){
   }
   throw new Error("Секция '"+name+"': неожиданный тип "+shapeOf(v));
 }
+/* Развёртка скомпилированного формата (sound-v0.3):
+   раскладка компилятора = main первым, затем fns в порядке ключей;
+   прыжки JZ/JMP — абсолютные числа, CALL/SPAWN — [имя, арность]. */
+function flattenCompiled(fns, mainBody, entryName){
+  const lines=[];
+  const bodies={};
+  for(const k of Object.keys(fns)){
+    const ex=extractBody(fns[k],k);
+    let b=ex.body;
+    if(typeof b==="string") b=String(b).split(/\r?\n/).filter(function(l){return l.trim();});
+    if(!Array.isArray(b)) throw new Error("Секция '"+k+"': не массив инструкций");
+    bodies[k]=b;
+  }
+  let mainBody2=mainBody;
+  if(mainBody2===undefined||mainBody2===null){
+    const en=(typeof entryName==="string"&&entryName)? entryName : "main";
+    if(bodies[en]!==undefined) mainBody2=bodies[en];
+  }
+  if(mainBody2===undefined||mainBody2===null) mainBody2=[];
+  if(typeof mainBody2==="string") mainBody2=mainBody2.split(/\r?\n/).filter(function(l){return l.trim();});
+  if(!Array.isArray(mainBody2)) throw new Error("main: "+shapeOf(mainBody2));
+  lines.push("main:");
+  for(const ins of mainBody2) lines.push(ins);
+  for(const k of Object.keys(bodies)){
+    lines.push(k+":");
+    for(const ins of bodies[k]) lines.push(ins);
+  }
+  return lines;
+}
+
 function sectionsToLines(fns, mainArr, entryName){
   const lines=[];
   const bodies={};
@@ -317,6 +381,9 @@ function sectionsToLines(fns, mainArr, entryName){
   }
   let entry = (typeof entryName==="string" && entryName)? entryName : "main";
   let mainBody = mainArr;
+  if(mainBody&&typeof mainBody==="object"&&!Array.isArray(mainBody)){
+    mainBody=extractBody(mainBody,"main").body;
+  }
   if(typeof mainBody==="string"){
     const nm=mainBody;
     if(bodies[nm]===undefined) throw new Error("main: имя '"+nm+"' не найдено в fns");
@@ -395,7 +462,7 @@ function detectImport(data){
         if(fns.length&&fns.every(function(f){return f&&typeof f==="object";})&&fns.every(function(f){return f.name||f.func||f.fn;})){
           const fnsObj={};
           for(const f of fns) fnsObj[f.name||f.func||f.fn]=f;
-          const lines=sectionsToLines(fnsObj, data.main, data.entry);
+          const lines=flattenCompiled(fns, data.main!==undefined? extractBody(data.main,"main").body : undefined, data.entry);
           return {type:"program", data:normalizeProgram(lines)};
         }
         throw new Error("fns: массив из "+fns.length+" элементов, но у элементов нет имени (ожидалось name/func/fn)");
@@ -403,6 +470,18 @@ function detectImport(data){
       throw new Error("fns: не распознан — "+shapeOf(fns));
     }
     const keys=Object.keys(data);
+    const looksSections=keys.length>0&&keys.every(function(k){
+      const v=data[k];
+      if(Array.isArray(v)) return true;
+      if(typeof v==="string") return true;
+      if(v&&typeof v==="object"&&(Array.isArray(v.code)||typeof v.code==="string"||Array.isArray(v.body))) return true;
+      return false;
+    });
+    if(looksSections){
+      const lines=sectionsToLines(data, undefined, undefined);
+      return {type:"program", data:normalizeProgram(lines)};
+    }
+
     const allArr=keys.length>0&&keys.every(function(k){return Array.isArray(data[k]);});
     if(allArr){
       const lines=[];
