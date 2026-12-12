@@ -1190,6 +1190,228 @@ function prCompile(src){
   return out;
 }
 
+/* Развёртка скомпилированного формата (sound-v0.3): main первым, затем fns в порядке ключей */
+function flattenCompiled(fns, mainBody, entryName){
+  const lines=[];
+  const bodies={};
+  for(const k of Object.keys(fns)){
+    const ex=extractBody(fns[k],k);
+    let b=ex.body;
+    if(typeof b==="string") b=String(b).split(/\r?\n/).filter(function(l){return l.trim();});
+    if(!Array.isArray(b)) throw new Error("Секция '"+k+"': не массив инструкций");
+    bodies[k]=b;
+  }
+  let mainBody2=mainBody;
+  if(mainBody2!==undefined&&mainBody2!==null&&typeof mainBody2==="object"&&!Array.isArray(mainBody2)){
+    mainBody2=extractBody(mainBody2,"main").body;
+  }
+  if(mainBody2===undefined||mainBody2===null){
+    const en=(typeof entryName==="string"&&entryName)? entryName : "main";
+    if(bodies[en]!==undefined) mainBody2=bodies[en];
+  }
+  if(mainBody2===undefined||mainBody2===null) mainBody2=[];
+  if(typeof mainBody2==="string") mainBody2=mainBody2.split(/\r?\n/).filter(function(l){return l.trim();});
+  if(!Array.isArray(mainBody2)) throw new Error("main: "+shapeOf(mainBody2));
+  lines.push("main:");
+  for(const ins of mainBody2) lines.push(ins);
+  for(const k of Object.keys(bodies)){
+    lines.push(k+":");
+    for(const ins of bodies[k]) lines.push(ins);
+  }
+  return lines;
+}
+function prTokenize(src){
+  const toks=[]; let i=0;
+  const syms=["=", "(", ")", ",", "+", "-", "*", ".", "&"];
+  while(i<src.length){
+    const c=src[i];
+    if(/\s/.test(c)){ i++; continue; }
+    if(/[0-9]/.test(c)){ let j=i; while(j<src.length&&/[0-9]/.test(src[j])) j++; toks.push({t:"num", v:Number(src.slice(i,j))}); i=j; continue; }
+    if(/[A-Za-z_]/.test(c)){ let j=i; while(j<src.length&&/[A-Za-z0-9_]/.test(src[j])) j++; toks.push({t:"id", v:src.slice(i,j)}); i=j; continue; }
+    if(src.startsWith("--", i)) break;
+    let m=false;
+    for(const s of syms){ if(src.startsWith(s,i)){ toks.push({t:"sym", v:s}); i+=s.length; m=true; break; } }
+    if(!m) throw new Error("PR: непонятный символ '"+c+"'");
+  }
+  return toks;
+}
+function prParseMul(toks,p){
+  let r=prParseAtom(toks,p);
+  while(toks[r.p]&&toks[r.p].t==="sym"&&toks[r.p].v==="*"){
+    const rr=prParseAtom(toks,r.p+1);
+    r={ast:{k:"op", op:"*", a:r.ast, b:rr.ast}, p:rr.p};
+  }
+  return r;
+}
+function prParseAdd(toks,p){
+  let r=prParseMul(toks,p);
+  while(toks[r.p]&&toks[r.p].t==="sym"&&(toks[r.p].v==="+"||toks[r.p].v==="-")){
+    const op=toks[r.p].v;
+    const rr=prParseMul(toks,r.p+1);
+    r={ast:{k:"op", op:op, a:r.ast, b:rr.ast}, p:rr.p};
+  }
+  return r;
+}
+function prParseAtom(toks,p){
+  const t=toks[p];
+  if(!t) throw new Error("PR: неожиданный конец выражения");
+  if(t.t==="num") return {ast:{k:"num", v:t.v}, p:p+1};
+  if(t.t==="sym"&&t.v==="("){
+    const r=prParseAdd(toks,p+1);
+    if(!toks[r.p]||toks[r.p].t!=="sym"||toks[r.p].v!==")") throw new Error("PR: ожидалась ')'");
+    return {ast:r.ast, p:r.p+1};
+  }
+  if(t.t==="id"){
+    if(toks[p+1]&&toks[p+1].t==="sym"&&toks[p+1].v==="("){
+      let q=p+2; const args=[];
+      if(toks[q]&&toks[q].t==="sym"&&toks[q].v===")"){
+        q++;
+      } else for(;;){
+        const r=prParseAdd(toks,q);
+        args.push(r.ast); q=r.p;
+        const sep=toks[q++];
+        if(!sep) throw new Error("PR: ожидалась ')' в вызове '"+t.v+"'");
+        if(sep.t==="sym"&&sep.v===")") break;
+        if(sep.t!=="sym"||sep.v!==",") throw new Error("PR: ожидался ',' или ')' в вызове '"+t.v+"'");
+      }
+      let spawn=false;
+      if(toks[q]&&toks[q].t==="sym"&&toks[q].v==="&"){ spawn=true; q++; }
+      return {ast:{k:"call", name:t.v, args:args, spawn:spawn}, p:q};
+    }
+    return {ast:{k:"var", name:t.v}, p:p+1};
+  }
+  throw new Error("PR: неожиданный токен в выражении: "+JSON.stringify(t));
+}
+function prParseExprAll(toks){
+  const r=prParseAdd(toks,0);
+  if(r.p!==toks.length) throw new Error("PR: лишние токены в выражении: "+JSON.stringify(toks.slice(r.p,r.p+2)));
+  return r.ast;
+}
+function prParse(src){
+  const rules=[]; let mainExpr=null;
+  for(const raw of String(src).split(/\r?\n/)){
+    const line=raw.trim();
+    if(!line||line.startsWith("--")) continue;
+    const toks=prTokenize(line);
+    if(!toks.length) continue;
+    let p=0;
+    const name=toks[p++];
+    if(name.t!=="id") throw new Error("PR: ожидалось имя правила");
+    let args=[];
+    if(toks[p]&&toks[p].t==="sym"&&toks[p].v==="("){
+      p++;
+      for(;;){
+        const a=toks[p++];
+        if(!a||(a.t!=="id"&&a.t!=="num")) throw new Error("PR: в заголовке '"+name.v+"' ожидалось имя или число");
+        args.push(a);
+        const sep=toks[p++];
+        if(sep&&sep.t==="sym"&&sep.v===")") break;
+        if(!sep||sep.t!=="sym"||sep.v!==",") throw new Error("PR: ожидался ',' или ')' в заголовке '"+name.v+"'");
+      }
+    }
+    if(!toks[p]||toks[p].t!=="sym"||toks[p].v!=="=") throw new Error("PR: ожидался '=' в правиле '"+name.v+"'");
+    p++;
+    const restToks=toks.slice(p);
+    if(!restToks.length||restToks[restToks.length-1].t!=="sym"||restToks[restToks.length-1].v!==".")
+      throw new Error("PR: правило '"+name.v+"' должно заканчиваться точкой");
+    restToks.pop();
+    const ex=prParseExprAll(restToks);
+    if(name.v==="main"&&args.length===0){ mainExpr=ex; continue; }
+    rules.push({name:name.v, args:args, expr:ex});
+  }
+  if(mainExpr===null) throw new Error("PR: нет правила main");
+  return {rules:rules, mainExpr:mainExpr};
+}
+function prVarMap(rule){
+  const m=new Map();
+  rule.args.forEach(function(a,i){ if(a.t==="id") m.set(a.v,i); });
+  return {map:m};
+}
+function prEmitExpr(out, ast, vm){
+  switch(ast.k){
+    case "num": out.push("PUSH "+ast.v); break;
+    case "var": {
+      const pos=vm.map.get(ast.name);
+      if(pos===undefined) throw new Error("PR: переменная '"+ast.name+"' не входит в заголовок правила");
+      out.push("LOAD "+pos); break;
+    }
+    case "op": {
+      prEmitExpr(out,ast.a,vm);
+      prEmitExpr(out,ast.b,vm);
+      out.push(ast.op==="+"? "ADD" : ast.op==="-"? "SUB" : "MUL");
+      break;
+    }
+    case "call": {
+      const ar=vm.ar[ast.name];
+      if(ar===undefined) throw new Error("PR: неизвестная функция '"+ast.name+"'");
+      if(ar!==ast.args.length) throw new Error("PR: '"+ast.name+"' ожидает "+ar+" аргументов, а получает "+ast.args.length);
+      for(const a of ast.args) prEmitExpr(out,a,vm);
+      out.push((ast.spawn?"SPAWN":"CALL")+' ["'+ast.name+'",'+ast.args.length+']');
+      if(ast.spawn) out.push("AWAIT null");
+      break;
+    }
+  }
+}
+function prCompile(src){
+  const parsed=prParse(src);
+  const groups={};
+  for(const r of parsed.rules){
+    const key=r.name+"#"+r.args.length;
+    if(groups[key]===undefined) groups[key]=[];
+    groups[key].push(r);
+  }
+  const fnArity={};
+  for(const key of Object.keys(groups)){
+    const parts=key.split("#");
+    fnArity[parts[0]]=Number(parts[1]);
+  }
+  const out=[];
+  for(const key of Object.keys(groups)){
+    const parts=key.split("#");
+    const fname=parts[0], arity=Number(parts[1]);
+    if(fname==="main"&&arity===0) continue;
+    const list=groups[key];
+    for(let i=0;i<list.length;i++){
+      const hasLit=list[i].args.some(function(a){return a.t==="num";});
+      if(!hasLit && i!==list.length-1)
+        throw new Error("PR: правило "+fname+" (№"+(i+1)+") без числовых позиций должно быть последним в группе");
+    }
+    out.push(fname+":");
+    const lastIdx=list.length-1;
+    const lastCatchAll=!list[lastIdx].args.some(function(a){return a.t==="num";});
+    for(let i=0;i<list.length;i++){
+      const r=list[i];
+      for(let p=0;p<r.args.length;p++){
+        if(r.args[p].t==="num"){
+          out.push("LOAD "+p);
+          out.push("PUSH "+r.args[p].v);
+          out.push("SUB");
+          out.push("JZ B_"+fname+"_"+i);
+        }
+      }
+      if(i===lastIdx&&!lastCatchAll) out.push("FAIL_"+fname);
+    }
+    if(lastCatchAll){
+      prEmitExpr(out, list[lastIdx].expr, Object.assign(prVarMap(list[lastIdx]), {ar:fnArity}));
+      out.push("RET");
+    }
+    for(let i=0;i<lastIdx;i++){
+      out.push("B_"+fname+"_"+i+":");
+      prEmitExpr(out, list[i].expr, Object.assign(prVarMap(list[i]), {ar:fnArity}));
+      out.push("RET");
+    }
+    if(!lastCatchAll){
+      out.push("B_"+fname+"_"+lastIdx+":");
+      prEmitExpr(out, list[lastIdx].expr, Object.assign(prVarMap(list[lastIdx]), {ar:fnArity}));
+      out.push("RET");
+    }
+  }
+  out.push("main:");
+  prEmitExpr(out, parsed.mainExpr, {map:new Map(), ar:fnArity});
+  out.push("HALT");
+  return out;
+}
+
 /* ================= UI ================= */
 (function(){
   var machine=null;
@@ -1429,6 +1651,18 @@ function prCompile(src){
   });
 
   /* ---------- Старт ---------- */
+  document.getElementById("prbuild").addEventListener("click",function(){
+    try{
+      var lines=prCompile(document.getElementById("prsrc").value);
+      stopRun();
+      curProg=lines; curProgName="(PR)";
+      machine=createMachine(lines);
+      document.querySelector('.tabbtn[data-tab="machine"]').click();
+      setStatus("PR скомпилирован: "+lines.length+" инструкций — жми Пуск");
+      render();
+    }catch(e){ setStatus("PR: "+e.message); }
+  });
+
   loadExample("double");
 })();
 </script>
