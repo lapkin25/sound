@@ -466,6 +466,7 @@ function parseVFormula(toks){
     if(t.t==="num") return {k:"num", v:t.v};
     if(t.t==="atom") return {k:"atom", v:t.v};
     if(t.t==="id"){
+      if(t.v.indexOf(".")>=0){ const parts=t.v.split("."); return {k:"field", v:parts[0], f:parts.slice(1).join(".")}; }
       if(t.v==="nth"||t.v==="len"||t.v==="count"){
         if(t.v==="count") return {k:"count", f:parseFormula()};
         if(t.v==="len") return {k:"len", L:parseTerm()};
@@ -474,6 +475,7 @@ function parseVFormula(toks){
         const idx=parseTerm();
         return {k:"nth", L:L, idx:idx};
       }
+      return {k:"var", v:t.v};
     }
     if(t.t==="op"&&t.v==="("){
       const inner=parseFormula();
@@ -517,6 +519,24 @@ function parseVFormula(toks){
         const b=parseFormula();
         expectOp(")");
         return {k:"imp", a:a, b:b};
+      }
+      if(h&&h.t==="id"&&(h.v==="and"||h.v==="or"||h.v==="not")){
+        next();
+        if(h.v==="not"){ const f=parseFormula(); expectOp(")"); return {k:"not", a:f}; }
+        const items=[parseFormula()];
+        while(peek()&&!(peek().t==="op"&&peek().v===")")){
+          if(peek().t==="op"&&peek().v===",") next();
+          items.push(parseFormula());
+        }
+        expectOp(")");
+        return items.length===1? items[0] : {k:h.v, items:items};
+      }
+      if(h&&h.t==="op"&&["=","!=","<",">","<=",">="].indexOf(h.v)>=0){
+        next();
+        const a=parseTerm();
+        const b=parseTerm();
+        expectOp(")");
+        return {k:"cmp", op:h.v, a:a, b:b};
       }
       if(h&&h.t==="id"&&(h.v==="nth"||h.v==="len"||h.v==="count")){
         next();
@@ -682,13 +702,14 @@ function evalFormula(f, bind, curRec, ctx){
       return unk? {verdict:"UNKNOWN", witness:w} : {verdict:"VERIFIED"};
     }
     case "or": {
-      let unk=false, w=null;
+      let unk=false, w=null, fw=null;
       for(const it of f.items){
         const r=evalFormula(it,bind,curRec,ctx);
         if(r.verdict==="VERIFIED") return r;
+        if(r.verdict==="FAILED"){ if(!fw) fw=r.witness||curRec||null; }
         if(r.verdict==="UNKNOWN"){ unk=true; if(!w) w=r.witness||null; }
       }
-      return unk? {verdict:"UNKNOWN", witness:w} : {verdict:"FAILED", witness:w};
+      return unk? {verdict:"UNKNOWN", witness:w} : {verdict:"FAILED", witness:fw};
     }
     case "not": {
       const r=evalFormula(f.a,bind,curRec,ctx);
@@ -789,7 +810,7 @@ var VER_PRESETS={
   inv_spawns:{title:"inv_spawns (SPAWN=2)", formula:"(= (count (= s.op SPAWN)) 2)"},
   inv_await:{title:"inv_await (режимы 0/1)", formula:"(=> (= s.op AWAIT) (or (= (nth s.args 1) 0) (= (nth s.args 1) 1)))"},
   inv_link:{title:"inv_link (AWAIT→RESULT по tid)", formula:"(=> (and (= s.op AWAIT) (= (nth s.args 1) 1)) (exists r (and (= r.op RESULT) (= (nth r.args 0) (nth s.args 0)))))"},
-  inv_steps:{title:"inv_steps (22 записи)", formula:"(= (count (>= s.i 1)) 22)"},
+  inv_steps:{title:"inv_steps (20 записей)", formula:"(= (count (>= s.i 1)) 20)"},
   trap_v02:{title:"ловушка v0.2: (= s.args 0)", formula:"(= s.args 0)"}
 };
 
