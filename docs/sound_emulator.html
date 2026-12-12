@@ -1,0 +1,879 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Эмулятор sound-машины + верификатор MM-P</title>
+<style>
+:root { --bg: #f6f6f2; --panel: #ffffff; --line: #d8d8d0; --accent: #3b6e5f; --cur: #ffe9b0; }
+* { box-sizing: border-box; }
+body { margin: 0; font-family: 'PT Sans', 'Segoe UI', sans-serif; background: var(--bg); color: #222; }
+header { background: var(--accent); color: #fff; padding: 10px 16px; display: flex; align-items: center; gap: 16px; }
+header h1 { font-size: 18px; margin: 0; font-weight: normal; }
+nav button { background: rgba(255,255,255,.15); color: #fff; border: none; padding: 6px 14px; border-radius: 4px; cursor: pointer; }
+nav button.active { background: #fff; color: var(--accent); }
+main { padding: 12px 16px; }
+.controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 10px; }
+.controls button, .controls select, .controls input[type=file] { padding: 5px 10px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); cursor: pointer; }
+#msg { min-height: 18px; color: #a33; margin-bottom: 8px; font-size: 14px; }
+.columns { display: grid; grid-template-columns: 1fr 1fr 1.3fr; gap: 10px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 8px; max-height: 70vh; overflow: auto; }
+.panel h3 { margin: 0 0 6px; font-size: 14px; color: var(--accent); }
+#program { font-size: 13px; }
+#program .lbl { font-weight: bold; margin-top: 4px; }
+#program div { padding: 1px 2px; white-space: nowrap; }
+#program .cur { background: var(--cur); border-radius: 3px; }
+#program .pc { display: inline-block; width: 30px; color: #888; }
+#program .mk { display: inline-block; width: 60px; color: var(--accent); font-size: 12px; }
+#state { font-family: 'Consolas', monospace; font-size: 12.5px; white-space: pre-wrap; }
+#protocolBox table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+#protocolBox th, #protocolBox td { border-bottom: 1px solid var(--line); padding: 2px 5px; text-align: left; }
+#protocolBox tr.new td { background: var(--cur); }
+.verif { max-width: 980px; }
+.verif textarea { width: 100%; height: 180px; font-family: 'Consolas', monospace; font-size: 12px; border: 1px solid var(--line); border-radius: 4px; padding: 6px; }
+.verif .row { display: flex; gap: 6px; margin: 8px 0; }
+.verif .row input { flex: 1; padding: 5px 8px; font-family: 'Consolas', monospace; border: 1px solid var(--line); border-radius: 4px; }
+.verif button { padding: 5px 10px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); cursor: pointer; }
+.verif button:hover { border-color: var(--accent); }
+#invbox { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+#vres { padding: 8px 12px; border-radius: 4px; font-weight: bold; margin: 8px 0; }
+#vres.ok { background: #dff0d8; color: #2b542c; }
+#vres.bad { background: #f2dede; color: #a94442; }
+#vres.warn { background: #fcf8e3; color: #8a6d3b; }
+#vres.err { background: #eee; color: #555; }
+#vtest { white-space: pre-wrap; font-size: 13px; }
+section[hidden] { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Эмулятор sound-машины</h1>
+  <nav><button id="tab-m" class="active">Машина</button><button id="tab-v">Верификатор</button></nav>
+</header>
+<main>
+<section id="pane-m">
+  <div class="controls">
+    <select id="examples"></select>
+    <button id="step">Шаг</button>
+    <button id="run">Пуск</button>
+    <button id="reset">Сброс</button>
+    <select id="speed"><option value="400">медленно</option><option value="120" selected>средне</option><option value="30">быстро</option></select>
+    <button id="export">Экспорт протокола (JSONL)</button>
+    <label>Файл: <input type="file" id="file" accept=".json,.jsonl,.txt"></label>
+    <input id="pastearea" placeholder="или вставь JSON программы" size="28">
+    <button id="paste">Загрузить из текста</button>
+  </div>
+  <div id="msg"></div>
+  <div class="columns">
+    <div class="panel"><h3>Программа</h3><div id="program"></div></div>
+    <div class="panel"><h3>Состояние задач</h3><div id="state"></div></div>
+    <div class="panel" id="protocolBox"><h3>Протокол</h3><div id="protocol"></div></div>
+  </div>
+</section>
+<section id="pane-v" hidden>
+  <div class="verif">
+    <h3>Домен: записи протокола (JSONL)</h3>
+    <textarea id="records" placeholder="каждая строка — запись протокола в JSON"></textarea>
+    <div class="row">
+      <button id="grab">Взять протокол машины</button>
+      <button id="selftest">Самотест</button>
+    </div>
+    <h3>Формула MM-P</h3>
+    <div class="row">
+      <input id="formula" placeholder="(forall (s) (=> (= s.op &quot;SPAWN&quot;) ...))">
+      <button id="check">Проверить</button>
+    </div>
+    <div id="invbox"></div>
+    <div id="vres" class="ok">VERIFIED</div>
+    <div id="vtest"></div>
+  </div>
+</section>
+</main>
+<script>
+//<CORE>
+'use strict';
+/* Ядро эмулятора sound-машины + верификатор MM-P v0.3 (JS-порт).
+   Работает и в node (тесты), и в браузере (sound_emulator.html). */
+
+function MMError(message) { const e = new Error(message); e.name = 'MMError'; return e; }
+function isMMError(e) { return e instanceof Error && e.name === 'MMError'; }
+function unk() { return { __unk: true }; }
+function isUnk(v) { return !!v && typeof v === 'object' && v.__unk === true; }
+
+/* ==================== ЧАСТЬ 1. МАШИНА ==================== */
+
+function compileProgram(lines) {
+  const code = [], labels = {};
+  for (const line of lines) {
+    if (line.label !== undefined && line.label !== null) { labels[line.label] = code.length; continue; }
+    code.push(line);
+  }
+  return { code, labels };
+}
+
+function makeMachine(lines) {
+  const { code, labels } = compileProgram(lines);
+  const records = [];
+  let recI = 0, cidCounter = 0, tidCounter = 0, lastCid = 0;
+  let result = null, finished = false, error = null;
+  const tasks = new Map();
+
+  function trace(op, args, tid, cid) {
+    records.push({ i: recI++, op, args: args.slice(), tid, cid: cid === undefined ? lastCid : cid });
+  }
+  function newTask(tid, cid, slots, entryPc) {
+    return { tid, pc: entryPc, stack: [], frames: [{ ret: null, cid: cid, slots: slots || {} }], parked: null, mailbox: [], done: false };
+  }
+  tasks.set(0, newTask(0, 0, {}, labels.main !== undefined ? labels.main : 0));
+  trace('ENTRY', [], 0, 0);
+
+  function curFrame(t) { return t.frames[t.frames.length - 1]; }
+  function mustLabel(name, op) { if (!(name in labels)) throw MMError(op + ': нет метки ' + name); return labels[name]; }
+
+  function execOne(t) {
+    const pc = t.pc;
+    if (pc >= code.length) { t.done = true; return; } // вышли за конец без HALT/RET
+    const ins = code[pc];
+    const frame = curFrame(t);
+    let nextPc = pc + 1;
+    const T = (op, args, cid) => trace(op, args, t.tid, cid);
+    switch (ins.op) {
+      case 'PUSH':
+        t.stack.push(ins.args[0]); T('PUSH', ins.args); break;
+      case 'LOAD': {
+        if (!frame || !(ins.args[0] in frame.slots)) throw MMError('LOAD: слот ' + ins.args[0] + ' не существует (tid ' + t.tid + ')');
+        t.stack.push(frame.slots[ins.args[0]]); T('LOAD', ins.args); break;
+      }
+      case 'STORE': {
+        if (!frame) throw MMError('STORE: нет фрейма');
+        frame.slots[ins.args[0]] = t.stack.pop(); T('STORE', ins.args); break;
+      }
+      case 'ADD': case 'SUB': case 'MUL': {
+        if (t.stack.length < 2) throw MMError(ins.op + ': не хватает операндов на стеке');
+        const b = t.stack.pop(), a = t.stack.pop();
+        const r = ins.op === 'ADD' ? a + b : ins.op === 'SUB' ? a - b : a * b;
+        t.stack.push(r); T(ins.op, []); break;
+      }
+      case 'JZ': {
+        if (!t.stack.length) throw MMError('JZ: пустой стек');
+        const v = t.stack.pop();
+        if (v === 0) nextPc = mustLabel(ins.args[0], 'JZ');
+        T('JZ', ins.args); break;
+      }
+      case 'JMP':
+        nextPc = mustLabel(ins.args[0], 'JMP'); T('JMP', ins.args); break;
+      case 'CALL': {
+        const name = ins.args[0], n = ins.args.length > 1 ? ins.args[1] : 0;
+        mustLabel(name, 'CALL');
+        if (t.stack.length < n) throw MMError('CALL: не хватает аргументов для ' + name);
+        const vals = n ? t.stack.splice(t.stack.length - n) : [];
+        const slots = {}; vals.forEach((v, i) => { slots[i] = v; });
+        cidCounter++; lastCid = cidCounter;
+        t.frames.push({ ret: pc + 1, cid: cidCounter, slots });
+        T('CALL', [name, n], cidCounter);
+        nextPc = labels[name];
+        break;
+      }
+      case 'RET': {
+        const base = t.frames.length === 1;
+        const v = base ? (t.stack.length ? t.stack[t.stack.length - 1] : 0) : t.stack.pop();
+        trace('RET', [v], t.tid, frame.cid);
+        if (!base) {
+          t.frames.pop();
+          nextPc = frame.ret; // возврат в адрес ИСЧЕЗАЮЩЕГО фрейма
+          t.stack.push(v);
+        } else {
+          // исчерпание базового фрейма: задача завершена, результат доставлен
+          t.done = true;
+          trace('RESULT', [frame.cid, v], t.tid, frame.cid);
+          let parent = null;
+          for (const p of tasks.values()) if (!p.done && p.parked === t.tid) { parent = p; break; }
+          if (parent) parent.mailbox.push({ cid: frame.cid, value: v });
+        }
+        break;
+      }
+      case 'SPAWN': {
+        const name = ins.args[0], n = ins.args.length > 1 ? ins.args[1] : 0;
+        mustLabel(name, 'SPAWN');
+        if (t.stack.length < n) throw MMError('SPAWN: не хватает аргументов для ' + name);
+        const vals = n ? t.stack.splice(t.stack.length - n) : [];
+        const slots = {}; vals.forEach((v, i) => { slots[i] = v; });
+        tidCounter++; cidCounter++;
+        const cid = cidCounter; lastCid = cid;
+        tasks.set(tidCounter, newTask(tidCounter, cid, slots, labels[name]));
+        T('SPAWN', [name, cid], cid);
+        break;
+      }
+      case 'AWAIT': {
+        const tid = ins.args[0];
+        if (!tasks.has(tid)) throw MMError('AWAIT по отсутствующему tid ' + tid);
+        if (t.mailbox.length) {
+          const msg = t.mailbox.shift();
+          T('AWAIT', [tid, 1]); // resume
+          t.stack.push(msg.value);
+          t.parked = null;
+        } else {
+          T('AWAIT', [tid, 0]); // suspend
+          t.parked = tid;
+          nextPc = pc; // остаться на той же инструкции до доставки
+        }
+        break;
+      }
+      case 'HALT': {
+        T('HALT', []);
+        t.done = true;
+        if (t.tid === 0 && t.stack.length) result = t.stack[t.stack.length - 1];
+        break;
+      }
+      default:
+        throw MMError('Неизвестный опкод ' + ins.op);
+    }
+    if (!t.done) t.pc = nextPc;
+  }
+
+  function readyList() {
+    return Array.from(tasks.values())
+      .filter(t => !t.done && (t.parked === null || t.mailbox.length > 0))
+      .sort((a, b) => a.tid - b.tid);
+  }
+
+  function step() {
+    if (finished) return false;
+    const ready = readyList();
+    if (!ready.length) {
+      const alive = Array.from(tasks.values()).filter(t => !t.done);
+      if (alive.length) {
+        const desc = alive.map(t => {
+          const child = t.parked !== null ? tasks.get(t.parked) : null;
+          const state = child && child.done ? 'потомок завершился без результата' : 'обе стороны ждут';
+          return 'tid ' + t.tid + ' ждёт ' + t.parked + ' (' + state + ')';
+        });
+        error = MMError('ДЕДЛОК: ' + desc.join('; '));
+      }
+      finished = true;
+      return false;
+    }
+    try { execOne(ready[0]); } catch (e) { error = e; finished = true; return false; }
+    if (error) { finished = true; return false; }
+    return true;
+  }
+
+  function run(maxSteps) {
+    let n = 0;
+    while (step()) { if (++n > (maxSteps || 200000)) { error = MMError('Превышен лимит шагов'); break; } }
+  }
+
+  return {
+    step, run,
+    get records() { return records; },
+    get finished() { return finished; },
+    get error() { return error; },
+    get result() { return result; },
+    getTasks() { return Array.from(tasks.values()).sort((a, b) => a.tid - b.tid); },
+    getCode() { return code; },
+    getLabels() { return labels; },
+    getLines() { return lines; }
+  };
+}
+
+function runSound(lines, maxSteps) {
+  const m = makeMachine(lines);
+  m.run(maxSteps);
+  if (m.error) throw m.error;
+  return m;
+}
+
+/* ---------- Примеры программ ---------- */
+const EXAMPLES = {
+  double: { title: 'double(5)', lines: [
+    { label: 'main' }, { op: 'PUSH', args: [5] }, { op: 'CALL', args: ['double', 1] }, { op: 'HALT' },
+    { label: 'double' }, { op: 'LOAD', args: [0] }, { op: 'PUSH', args: [2] }, { op: 'MUL' }, { op: 'RET' }
+  ] },
+  fib: { title: 'fib(5) — CALL-рекурсия', lines: [
+    { label: 'main' }, { op: 'PUSH', args: [5] }, { op: 'CALL', args: ['fib', 1] }, { op: 'HALT' },
+    { label: 'fib' },
+    { op: 'LOAD', args: [0] }, { op: 'JZ', args: ['ret_n'] },
+    { op: 'LOAD', args: [0] }, { op: 'PUSH', args: [1] }, { op: 'SUB' }, { op: 'JZ', args: ['ret_one'] },
+    { op: 'LOAD', args: [0] }, { op: 'PUSH', args: [1] }, { op: 'SUB' }, { op: 'CALL', args: ['fib', 1] },
+    { op: 'LOAD', args: [0] }, { op: 'PUSH', args: [2] }, { op: 'SUB' }, { op: 'CALL', args: ['fib', 1] },
+    { op: 'ADD' }, { op: 'RET' },
+    { label: 'ret_n' }, { op: 'LOAD', args: [0] }, { op: 'RET' },
+    { label: 'ret_one' }, { op: 'PUSH', args: [1] }, { op: 'RET' }
+  ] },
+  tasks: { title: 'tasks — SPAWN/AWAIT', lines: [
+    { label: 'main' }, { op: 'PUSH', args: [7] }, { op: 'SPAWN', args: ['dup', 1] }, { op: 'AWAIT', args: [1] },
+    { op: 'PUSH', args: [4] }, { op: 'SPAWN', args: ['dup', 1] }, { op: 'AWAIT', args: [2] },
+    { op: 'ADD' }, { op: 'HALT' },
+    { label: 'dup' }, { op: 'LOAD', args: [0] }, { op: 'LOAD', args: [0] }, { op: 'ADD' }, { op: 'RET' }
+  ] },
+  deadlock: { title: 'deadlock — потомок без результата', lines: [
+    { label: 'main' }, { op: 'PUSH', args: [1] }, { op: 'SPAWN', args: ['child', 0] }, { op: 'AWAIT', args: [1] },
+    { op: 'HALT' },
+    { label: 'child' }, { op: 'HALT' }
+  ] }
+};
+
+/* ---------- Сериализация протокола ---------- */
+function recordsToJSONL(records) { return records.map(r => JSON.stringify(r)).join('\n'); }
+function parseJSONL(text) {
+  return text.split('\n').map(s => s.trim()).filter(Boolean).map((s, k) => {
+    const r = JSON.parse(s);
+    if (r.i === undefined) r.i = k;
+    return r;
+  });
+}
+
+/* ==================== ЧАСТЬ 2. ВЕРИФИКАТОР MM-P v0.3 ==================== */
+
+/* --- Токенизатор --- */
+function tokenize(src) {
+  const tokens = []; let i = 0;
+  while (i < src.length) {
+    const c = src[i];
+    if (/\s/.test(c)) { i++; continue; }
+    if (c === '(' || c === ')' || c === '[' || c === ']') { tokens.push(c); i++; continue; }
+    if (c === '"') {
+      let j = i + 1;
+      while (j < src.length && src[j] !== '"') j++;
+      if (j >= src.length) throw MMError('PARSER: незакрытая строка');
+      tokens.push({ t: 'str', v: src.slice(i + 1, j) }); i = j + 1; continue;
+    }
+    if (/[0-9]/.test(c) || (c === '-' && /[0-9]/.test(src[i + 1] || ''))) {
+      let j = i + 1;
+      while (j < src.length && /[0-9]/.test(src[j])) j++;
+      tokens.push({ t: 'num', v: parseInt(src.slice(i, j), 10) }); i = j; continue;
+    }
+    if (src.startsWith('=>', i)) { tokens.push('=>'); i += 2; continue; }
+    if ('=<>+*'.includes(c)) { tokens.push(c); i++; continue; }
+    let j = i;
+    while (j < src.length && /[A-Za-z0-9_.]/.test(src[j])) j++;
+    if (j === i) throw MMError('PARSER: неожиданный символ ' + JSON.stringify(c));
+    tokens.push(src.slice(i, j)); i = j;
+  }
+  return tokens;
+}
+
+/* --- Парсер --- */
+function parseFormula(src) {
+  const tokens = tokenize(src);
+  let pos = 0;
+  function peek() { return tokens[pos]; }
+  function next() { if (pos >= tokens.length) throw MMError('PARSER: неожиданный конец'); return tokens[pos++]; }
+  function expect(tok) {
+    const t = next();
+    if (t !== tok) throw MMError('PARSER: ждал ' + tok + ', получил ' + JSON.stringify(t));
+  }
+  function isStr(t) { return typeof t === 'string'; }
+  function parseForm() {
+    const t = next();
+    if (t === '(') return parseCall();
+    if (t === '[') return parseListLit();
+    if (typeof t === 'object') return t.t === 'num' ? { k: 'num', v: t.v } : { k: 'str', v: t.v };
+    if (t === 'true') return { k: 'true' };
+    if (t === 'false') return { k: 'false' };
+    if (t.indexOf('.') >= 0) {
+      const parts = t.split('.');
+      return { k: 'field', v: parts[0], path: parts.slice(1) };
+    }
+    return { k: 'sym', name: t };
+  }
+  function parseListLit() {
+    const items = [];
+    while (peek() !== ']') {
+      if (pos >= tokens.length) throw MMError('PARSER: незакрытый список');
+      items.push(parseForm());
+    }
+    next();
+    return { k: 'list', items };
+  }
+  function parseCall() {
+    const head = next();
+    if (!isStr(head)) throw MMError('PARSER: ждал имя формы');
+    switch (head) {
+      case '=': case '<': case '>': {
+        const a = parseForm(), b = parseForm(); expect(')');
+        return { k: 'cmp', op: head, a, b };
+      }
+      case 'and': case 'or': {
+        const fs = [];
+        while (peek() !== ')') {
+          if (pos >= tokens.length) throw MMError('PARSER: незакрытая форма ' + head);
+          fs.push(parseForm());
+        }
+        expect(')');
+        if (!fs.length) throw MMError('PARSER: пустой ' + head);
+        return { k: head, fs };
+      }
+      case 'not': { const f = parseForm(); expect(')'); return { k: 'not', f }; }
+      case '=>': { const a = parseForm(), b = parseForm(); expect(')'); return { k: 'imp', a, b }; }
+      case 'forall': case 'exists': case 'exists1': case 'count': {
+        expect('(');
+        const v = next(); expect(')');
+        if (!isStr(v) || v.indexOf('.') >= 0) throw MMError('PARSER: ждал переменную в ' + head);
+        const f = parseForm(); expect(')');
+        return { k: head, v, f };
+      }
+      case 'nth': { const a = parseForm(), b = parseForm(); expect(')'); return { k: 'nth', a, b }; }
+      case 'len': { const a = parseForm(); expect(')'); return { k: 'len', a }; }
+      case '+': case '*': {
+        const a = parseForm(), b = parseForm(); expect(')');
+        return { k: head === '+' ? 'add' : 'mul', a, b };
+      }
+      default: throw MMError('PARSER: неизвестная форма ' + head);
+    }
+  }
+  const ast = parseForm();
+  if (pos !== tokens.length) throw MMError('PARSER: лишние символы после формулы');
+  return ast;
+}
+
+/* --- Сравнение с нормализацией строк/чисел --- */
+function deepEq(a, b) {
+  if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((x, i) => deepEq(x, b[i]));
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  return a === b;
+}
+function cmpEq(a, b, op) {
+  let x = a, y = b;
+  if (typeof x === 'string' && typeof y === 'number') { const n = Number(x); if (!isNaN(n)) x = n; }
+  if (typeof y === 'string' && typeof x === 'number') { const n = Number(y); if (!isNaN(n)) y = n; }
+  if (op === '=') return deepEq(x, y);
+  if (op === '<') return x < y;
+  return x > y;
+}
+
+/* --- Вычисление термов --- */
+function evalTerm(node, ctx) {
+  switch (node.k) {
+    case 'num': return node.v;
+    case 'str': return node.v;
+    case 'sym': return node.name;
+    case 'list': return node.items.map(x => evalTerm(x, ctx));
+    case 'field': {
+      const base = (node.v in ctx.env) ? ctx.env[node.v] : ctx.rec;
+      if (base === null || base === undefined) return unk();
+      let val = base;
+      for (const f of node.path) val = (val !== null && typeof val === 'object') ? val[f] : null;
+      return val === undefined ? null : val;
+    }
+    case 'nth': {
+      const arr = evalTerm(node.a, ctx), idx = evalTerm(node.b, ctx);
+      if (isUnk(arr) || isUnk(idx)) return unk();
+      if (!Array.isArray(arr)) throw MMError('nth применён к не-списку');
+      if (typeof idx !== 'number') throw MMError('nth: индекс не число');
+      if (idx < 0 || idx >= arr.length) return unk();
+      return arr[idx];
+    }
+    case 'len': {
+      const a = evalTerm(node.a, ctx);
+      if (isUnk(a)) return unk();
+      if (!Array.isArray(a)) throw MMError('len применён к не-списку');
+      return a.length;
+    }
+    case 'add': case 'mul': {
+      const a = evalTerm(node.a, ctx), b = evalTerm(node.b, ctx);
+      if (isUnk(a) || isUnk(b)) return unk();
+      if (typeof a !== 'number' || typeof b !== 'number') throw MMError((node.k === 'add' ? '+' : '*') + ': операнд не число');
+      return node.k === 'add' ? a + b : a * b;
+    }
+    case 'count': {
+      let n = 0;
+      const saved = ctx.state.suppress;
+      ctx.state.suppress = true;
+      try {
+        for (const rec of ctx.records) {
+          const sub = { env: Object.assign({}, ctx.env, mk(node.v, rec)), rec, pos: 0, records: ctx.records, state: ctx.state };
+          if (evalFormula(node.f, sub).v === 'V') n++;
+        }
+      } finally { ctx.state.suppress = saved; }
+      return n;
+    }
+    default: throw MMError('Неизвестный терм: ' + node.k);
+  }
+}
+function mk(name, val) { const o = {}; o[name] = val; return o; }
+
+/* --- Вычисление формул со свидетелями --- */
+function evalFormula(node, ctx) {
+  const st = ctx.state;
+  switch (node.k) {
+    case 'true': return { v: 'V' };
+    case 'false': return { v: 'F' };
+    case 'cmp': {
+      let a, b;
+      try { a = evalTerm(node.a, ctx); b = evalTerm(node.b, ctx); }
+      catch (e) { if (isMMError(e)) { st.error = e; return { v: 'E' }; } throw e; }
+      if (isUnk(a) || isUnk(b)) { st.unknowns++; return { v: 'U' }; }
+      if (cmpEq(a, b, node.op)) return { v: 'V' };
+      if (!st.suppress && st.witness === null) st.witness = ctx.rec ? (ctx.rec.i !== undefined ? ctx.rec.i : ctx.pos) : null;
+      return { v: 'F' };
+    }
+    case 'and': {
+      let worst = 'V';
+      for (const f of node.fs) {
+        const r = evalFormula(f, ctx);
+        if (r.v === 'F') return { v: 'F' };
+        if (r.v === 'E') return { v: 'E' };
+        if (r.v === 'U') worst = 'U';
+      }
+      return { v: worst };
+    }
+    case 'or': {
+      let sawU = false;
+      for (const f of node.fs) {
+        const r = evalFormula(f, ctx);
+        if (r.v === 'V') return { v: 'V' };
+        if (r.v === 'E') return { v: 'E' };
+        if (r.v === 'U') sawU = true;
+      }
+      return { v: sawU ? 'U' : 'F' };
+    }
+    case 'not': {
+      const r = evalFormula(node.f, ctx);
+      if (r.v === 'E') return { v: 'E' };
+      if (r.v === 'U') return { v: 'U' };
+      return { v: r.v === 'V' ? 'F' : 'V' };
+    }
+    case 'imp': {
+      const saved = st.suppress;
+      st.suppress = true; // антецедент не штампует
+      let a;
+      try { a = evalFormula(node.a, ctx); } finally { st.suppress = saved; }
+      if (a.v === 'E') return { v: 'E' };
+      if (a.v === 'F') return { v: 'V' };
+      if (a.v === 'U') return { v: 'U' };
+      return evalFormula(node.b, ctx);
+    }
+    case 'forall': case 'exists': case 'exists1': {
+      let pass = 0, fail = 0, unkCount = 0, firstFail = null;
+      const saved = st.suppress;
+      if (node.k !== 'forall') st.suppress = true; // exists не штампует проходных
+      try {
+        for (let idx = 0; idx < ctx.records.length; idx++) {
+          const rec = ctx.records[idx];
+          const sub = { env: Object.assign({}, ctx.env, mk(node.v, rec)), rec, pos: idx, records: ctx.records, state: st };
+          let r;
+          try { r = evalFormula(node.f, sub); }
+          catch (e) { if (isMMError(e)) { st.error = e; r = { v: 'E' }; } else throw e; }
+          if (r.v === 'F') { fail++; if (firstFail === null) firstFail = idx; }
+          else if (r.v === 'U') unkCount++;
+          else if (r.v === 'V') pass++;
+        }
+      } finally { st.suppress = saved; }
+      if (st.error) return { v: 'E' };
+      if (node.k === 'forall') {
+        if (fail) {
+          if (st.witness === null && !st.suppress) st.witness = firstFail;
+          return { v: 'F' };
+        }
+        return unkCount ? { v: 'U' } : { v: 'V' };
+      }
+      if (node.k === 'exists') return pass ? { v: 'V' } : (unkCount ? { v: 'U' } : { v: 'F' });
+      if (pass === 1 && !unkCount) return { v: 'V' };
+      if (pass === 0 && unkCount) return { v: 'U' };
+      return { v: 'F' };
+    }
+    default: throw MMError('Неизвестная формула: ' + node.k);
+  }
+}
+
+/* --- Свободные переменные --- */
+function freeVars(node, bound, out) {
+  if (!node || typeof node !== 'object') return;
+  if (node.k === 'field') { if (!bound.has(node.v)) out.add(node.v); return; }
+  if (node.k === 'forall' || node.k === 'exists' || node.k === 'exists1' || node.k === 'count') {
+    const nb = new Set(bound); nb.add(node.v);
+    freeVars(node.f, nb, out); return;
+  }
+  for (const key of ['a', 'b', 'f']) if (node[key]) freeVars(node[key], bound, out);
+  if (node.fs) for (const f of node.fs) freeVars(f, bound, out);
+  if (node.items) for (const x of node.items) freeVars(x, bound, out);
+}
+
+/* --- Главная проверка --- */
+function checkFormula(src, records) {
+  let ast;
+  try { ast = parseFormula(src); }
+  catch (e) { return { verdict: 'ERROR', error: e.message }; }
+  const free = new Set();
+  try { freeVars(ast, new Set(), free); }
+  catch (e) { return { verdict: 'ERROR', error: e.message }; }
+  const state = { unknowns: 0, witness: null, error: null, suppress: false };
+  let result = null, worst = 'V';
+  if (free.has('s')) {
+    // свободная s — forall-шаблон по всем записям
+    for (let idx = 0; idx < records.length; idx++) {
+      const ctx = { env: { s: records[idx] }, rec: records[idx], pos: idx, records, state };
+      const r = evalFormula(ast, ctx);
+      if (r.v === 'F') { result = 'F'; break; }
+      if (r.v === 'E') { result = 'E'; break; }
+      if (r.v === 'U') worst = 'U';
+    }
+    if (result === null) result = worst;
+  } else {
+    const ctx = { env: {}, rec: null, pos: 0, records, state };
+    result = evalFormula(ast, ctx).v;
+  }
+  if (result === 'F') return { verdict: 'FAILED', witness: state.witness, unknowns: state.unknowns };
+  if (result === 'E') return { verdict: 'ERROR', error: state.error ? state.error.message : 'ошибка вычисления' };
+  if (result === 'U' || state.unknowns > 0) return { verdict: 'UNKNOWN', unknowns: state.unknowns };
+  return { verdict: 'VERIFIED' };
+}
+
+/* --- Кнопки-инварианты для вкладки верификатора --- */
+const INVARIANTS = [
+  { name: 'inv_nonneg', title: 'inv_nonneg: результаты неотрицательны',
+    f: '(forall (s) (=> (= s.op "RESULT") (not (< (nth s.args 1) 0))))' },
+  { name: 'inv_spawns', title: 'inv_spawns: порождено 2 задачи',
+    f: '(= (count (s) (= s.op "SPAWN")) 2)' },
+  { name: 'inv_await', title: 'inv_await: 4 записи AWAIT',
+    f: '(= (count (s) (= s.op "AWAIT")) 4)' },
+  { name: 'inv_link', title: 'inv_link: каждый resume находит свой RESULT',
+    f: '(forall (s) (=> (and (= s.op "AWAIT") (= (nth s.args 1) 1)) (exists (r) (and (= r.op "RESULT") (= (nth r.args 0) (nth s.args 0))))))' },
+  { name: 'trap_v02', title: 'ловушка v0.2: (= s.args 0)',
+    f: '(= s.args 0)' }
+];
+
+/* --- Самотест верификатора --- */
+function R(i, op, args, tid, cid) { return { i, op, args, tid, cid }; }
+const SELFTEST = [
+  { name: 'cmp_true', recs: [], f: '(= 1 1)', verdict: 'VERIFIED' },
+  { name: 'cmp_false', recs: [], f: '(= 1 2)', verdict: 'FAILED' },
+  { name: 'cmp_witness', recs: [R(0, 'HALT', [], 0, 2)], f: '(= s.op "X")', verdict: 'FAILED', witness: 0 },
+  { name: 'forall_pass', recs: [R(0, 'PUSH', [5], 0, 0), R(1, 'LOAD', [0], 1, 0)], f: '(forall (s) (not (< s.tid 0)))', verdict: 'VERIFIED' },
+  { name: 'forall_fail', recs: [R(0, 'PUSH', [5], 0, 0), R(1, 'LOAD', [0], 1, 0)], f: '(forall (s) (= s.tid 0))', verdict: 'FAILED', witness: 1 },
+  { name: 'exists_pass', recs: [R(0, 'SPAWN', ['dup', 1], 0, 1)], f: '(exists (s) (= s.op "SPAWN"))', verdict: 'VERIFIED' },
+  { name: 'exists_fail', recs: [R(0, 'HALT', [], 0, 0)], f: '(exists (s) (= s.op "SPAWN"))', verdict: 'FAILED' },
+  { name: 'exists1_pass', recs: [R(0, 'SPAWN', ['dup', 1], 0, 1)], f: '(exists1 (s) (= s.op "SPAWN"))', verdict: 'VERIFIED' },
+  { name: 'exists1_two', recs: [R(0, 'SPAWN', ['a', 1], 0, 1), R(1, 'SPAWN', ['b', 2], 0, 2)], f: '(exists1 (s) (= s.op "SPAWN"))', verdict: 'FAILED' },
+  { name: 'imp_vacuous', recs: [R(0, 'HALT', [], 0, 0)], f: '(=> (= s.op "SPAWN") (= s.tid 99))', verdict: 'VERIFIED' },
+  { name: 'imp_fail', recs: [R(0, 'SPAWN', ['dup', 1], 0, 1)], f: '(=> (= s.op "SPAWN") (= s.tid 5))', verdict: 'FAILED', witness: 0 },
+  { name: 'nth_unknown', recs: [R(0, 'AWAIT', [1, 0], 0, 0)], f: '(= (nth s.args 5) 0)', verdict: 'UNKNOWN', unknowns: 1 },
+  { name: 'len_ok', recs: [R(0, 'AWAIT', [1, 0], 0, 0)], f: '(= (len s.args) 2)', verdict: 'VERIFIED' },
+  { name: 'not_unknown', recs: [R(0, 'AWAIT', [1, 0], 0, 0)], f: '(not (= (nth s.args 5) 0))', verdict: 'UNKNOWN' },
+  { name: 'count_ok', recs: [R(0, 'AWAIT', [1, 0], 0, 0), R(1, 'AWAIT', [1, 1], 0, 0), R(2, 'HALT', [], 0, 0)], f: '(= (count (s) (= s.op "AWAIT")) 2)', verdict: 'VERIFIED' },
+  { name: 'count_bad', recs: [R(0, 'AWAIT', [1, 0], 0, 0), R(1, 'AWAIT', [1, 1], 0, 0), R(2, 'HALT', [], 0, 0)], f: '(= (count (s) (= s.op "AWAIT")) 3)', verdict: 'FAILED' }
+];
+
+function verifierSelftest() {
+  const failures = [];
+  for (const c of SELFTEST) {
+    const res = checkFormula(c.f, c.recs);
+    let ok = res.verdict === c.verdict;
+    if (ok && c.witness !== undefined) ok = res.witness === c.witness;
+    if (ok && c.unknowns !== undefined) ok = (res.unknowns || 0) >= c.unknowns;
+    if (!ok) failures.push({ name: c.name, expected: c.verdict + (c.witness !== undefined ? ' w=' + c.witness : ''), got: JSON.stringify(res) });
+  }
+  return failures;
+}
+
+/* ==================== ЭКСПОРТ (node) ==================== */
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    MMError, isMMError,
+    compileProgram, makeMachine, runSound,
+    parseFormula, checkFormula, verifierSelftest,
+    EXAMPLES, INVARIANTS, SELFTEST,
+    recordsToJSONL, parseJSONL
+  };
+}
+
+//</CORE>
+
+/* ==================== ЧАСТЬ 3. ИНТЕРФЕЙС ==================== */
+const $ = id => document.getElementById(id);
+let program = null;
+let machine = null;
+let timer = null;
+
+function escapeHtml(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+function setProgram(lines) {
+  program = lines;
+  resetMachine();
+}
+
+function resetMachine() {
+  if (timer) { clearInterval(timer); timer = null; $('run').textContent = 'Пуск'; }
+  machine = makeMachine(program);
+  $('msg').textContent = '';
+  render();
+}
+
+function render() {
+  renderProgram(); renderState(); renderProtocol();
+  if (machine.finished) {
+    if (machine.error) $('msg').textContent = 'Ошибка: ' + machine.error.message;
+    else $('msg').textContent = 'Программа завершена. Итог (стек main): ' + machine.result;
+  } else $('msg').textContent = '';
+}
+
+function renderProgram() {
+  const lines = machine.getLines();
+  const states = machine.getTasks();
+  let out = '', pc = 0;
+  for (const line of lines) {
+    if (line.label !== undefined && line.label !== null) {
+      out += '<div class="lbl">' + escapeHtml(line.label) + ':</div>';
+      continue;
+    }
+    const here = states.filter(t => !t.done && t.pc === pc);
+    const marks = here.map(t => (t.parked !== null ? '·' : '▸') + t.tid).join(' ');
+    const cls = here.length ? 'cur' : '';
+    const args = line.args && line.args.length ? ' ' + line.args.map(a => typeof a === 'string' ? a : a).join(' ') : '';
+    out += '<div class="' + cls + '"><span class="pc">' + pc + '</span>' +
+      (marks ? '<span class="mk">' + escapeHtml(marks) + '</span>' : '<span class="mk"></span>') +
+      '<code>' + escapeHtml(line.op + args) + '</code></div>';
+    pc++;
+  }
+  $('program').innerHTML = out;
+}
+
+function renderState() {
+  const ts = machine.getTasks();
+  let out = '';
+  for (const t of ts) {
+    const status = t.done ? '[завершена]' : (t.parked !== null ? '[ждёт ' + t.parked + ']' : '[активна]');
+    out += '<b>tid ' + t.tid + '</b> ' + status + '\n';
+    out += '  стек:   [' + t.stack.join(' ') + ']\n';
+    out += '  фреймы: ' + t.frames.map(fr => '{ret:' + (fr.ret === null ? '—' : fr.ret) + ', cid:' + fr.cid + ', слоты:' + JSON.stringify(fr.slots) + '}').join(' ') + '\n';
+    out += '  почта:  ' + (t.mailbox.length ? JSON.stringify(t.mailbox) : '—') + '\n\n';
+  }
+  $('state').innerHTML = escapeHtml(out);
+}
+
+function renderProtocol() {
+  const recs = machine.records;
+  let html = '<table><tr><th>i</th><th>op</th><th>args</th><th>tid</th><th>cid</th></tr>';
+  for (let k = 0; k < recs.length; k++) {
+    const r = recs[k];
+    const cls = k === recs.length - 1 ? ' class="new"' : '';
+    html += '<tr' + cls + '><td>' + r.i + '</td><td>' + escapeHtml(r.op) + '</td><td>' + escapeHtml(JSON.stringify(r.args)) + '</td><td>' + r.tid + '</td><td>' + r.cid + '</td></tr>';
+  }
+  $('protocol').innerHTML = html + '</table>';
+  $('protocolBox').scrollTop = 1e9;
+}
+
+function stopRun() { if (timer) { clearInterval(timer); timer = null; $('run').textContent = 'Пуск'; } }
+
+function stepOnce() {
+  const ok = machine.step();
+  if (!ok && machine.error) $('msg').textContent = 'Ошибка: ' + machine.error.message;
+  render();
+}
+
+function toggleRun() {
+  if (timer) { stopRun(); return; }
+  const speed = parseInt($('speed').value, 10);
+  $('run').textContent = 'Пауза';
+  timer = setInterval(() => {
+    const ok = machine.step();
+    render();
+    if (!ok) stopRun();
+  }, speed);
+}
+
+function exportJSONL() {
+  const blob = new Blob([recordsToJSONL(machine.records)], { type: 'application/jsonl' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'protocol.jsonl';
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+function loadJSONText(text) {
+  let obj;
+  try { obj = JSON.parse(text); } catch (e) { $('msg').textContent = 'Не JSON: ' + e.message; return; }
+  const lines = Array.isArray(obj) ? obj : obj.prog;
+  if (!Array.isArray(lines)) { $('msg').textContent = 'Ожидался массив инструкций или {fmt, prog}'; return; }
+  setProgram(lines);
+}
+
+/* --- Верификатор --- */
+function fillRecords() {
+  if (machine && machine.records.length) $('records').value = recordsToJSONL(machine.records);
+}
+
+function runCheck() {
+  const recs = parseJSONL($('records').value);
+  const src = $('formula').value.trim();
+  const res = checkFormula(src, recs);
+  const box = $('vres');
+  let cls = 'ok', txt = 'VERIFIED';
+  if (res.verdict === 'FAILED') { cls = 'bad'; txt = 'FAILED'; }
+  if (res.verdict === 'UNKNOWN') { cls = 'warn'; txt = 'UNKNOWN'; }
+  if (res.verdict === 'ERROR') { cls = 'err'; txt = 'ERROR'; }
+  let extra = '';
+  if (res.witness !== null && res.witness !== undefined) extra += ' · свидетель: запись ' + res.witness;
+  if (res.unknowns) extra += ' · unknowns: ' + res.unknowns;
+  if (res.error) extra += ' · ' + res.error;
+  box.className = cls;
+  box.textContent = txt + extra;
+}
+
+function runSelftest() {
+  const vf = verifierSelftest();
+  const box = $('vtest');
+  if (!vf.length) { box.className = 'ok'; box.textContent = 'Самотест верификатора: ' + SELFTEST.length + ' из ' + SELFTEST.length + ' — OK'; }
+  else { box.className = 'bad'; box.textContent = 'Провалов: ' + vf.length + '\n' + vf.map(x => x.name + ': ожид ' + x.expected + ', получ ' + x.got).join('\n'); }
+}
+
+function buildInvariantButtons() {
+  const box = $('invbox');
+  box.innerHTML = '';
+  const stepsF = '(= (count (s) true) ' + parseJSONL($('records').value).length + ')';
+  const items = INVARIANTS.concat([{ name: 'inv_steps', title: 'inv_steps: число записей сходится', f: stepsF }]);
+  for (const inv of items) {
+    const b = document.createElement('button');
+    b.textContent = inv.title;
+    b.onclick = () => { $('formula').value = inv.f; runCheck(); };
+    box.appendChild(b);
+  }
+}
+
+/* --- Привязка кнопок --- */
+$('tab-m').onclick = () => switchTab('m');
+$('tab-v').onclick = () => switchTab('v');
+function switchTab(t) {
+  $('pane-m').hidden = t !== 'm';
+  $('pane-v').hidden = t !== 'v';
+  $('tab-m').className = t === 'm' ? 'active' : '';
+  $('tab-v').className = t === 'v' ? 'active' : '';
+  if (t === 'v') { fillRecords(); buildInvariantButtons(); }
+}
+
+$('step').onclick = stepOnce;
+$('run').onclick = toggleRun;
+$('reset').onclick = resetMachine;
+$('export').onclick = exportJSONL;
+$('speed').onchange = () => { if (timer) { stopRun(); toggleRun(); } };
+$('examples').onchange = e => {
+  const ex = EXAMPLES[e.target.value];
+  if (ex) setProgram(ex.lines);
+};
+$('file').onchange = e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  f.text().then(loadJSONText);
+};
+$('paste').onclick = () => loadJSONText($('pastearea').value);
+$('grab').onclick = () => { fillRecords(); buildInvariantButtons(); };
+$('check').onclick = runCheck;
+$('formula').onkeydown = e => { if (e.key === 'Enter') runCheck(); };
+$('selftest').onclick = runSelftest;
+
+/* --- Старт --- */
+const exSel = $('examples');
+for (const key of Object.keys(EXAMPLES)) {
+  const opt = document.createElement('option');
+  opt.value = key; opt.textContent = EXAMPLES[key].title;
+  exSel.appendChild(opt);
+}
+program = EXAMPLES.double.lines;
+machine = makeMachine(program);
+exSel.value = 'double';
+render();
+
+</script>
+</body>
+</html>
