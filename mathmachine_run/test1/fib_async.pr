@@ -1,0 +1,8 @@
+fib(0) = 1.
+fib(1) = 1.
+fib(n) = add(fib(n-1) &, fib(n-2) &).
+
+add(0, b) = b.
+add(a, b) = add(a - 1, b + 1).
+
+main = fib(5).
