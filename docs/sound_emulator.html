@@ -282,38 +282,44 @@ function createMachine(progRaw){
 /* ================= ИМПОРТ ================= */
 function detectImport(data){
   if(typeof data==="string"){
-    const txt=data.trim();
+    let txt=data.replace(/^\ufeff/,"").replace(/^[\u200b\u200e\u200f]+/,"").trim();
     if(!txt) throw new Error("Пустой ввод");
-    let parsed=null;
-    try{ parsed=JSON.parse(txt); }catch(e){}
-    if(parsed!==null) return detectImport(parsed);
+    let parsed=null, parseErr=null;
+    try{ parsed=JSON.parse(txt); }catch(e){ parseErr=e; }
+    if(parsed!==null&&parsed!==undefined) return detectImport(parsed);
     const lines=txt.split(/\r?\n/).filter(function(l){return l.trim();});
     if(lines.length){
-      let allJson=true;
-      try{ parsed=lines.map(function(l){return JSON.parse(l);}); }
+      let allJson=true, arr=null;
+      try{ arr=lines.map(function(l){return JSON.parse(l);}); }
       catch(e2){ allJson=false; }
-      if(allJson) return detectImport(parsed);
-      const prog=parseProgram(lines);
-      if(prog.length) return {type:"program", data:prog};
+      if(allJson) return detectImport(arr);
     }
+    if(txt[0]==="{"||txt[0]==="["){
+      throw new Error("Похоже на JSON, но не разобрался: "+(parseErr?parseErr.message:"неизвестная ошибка"));
+    }
+    const prog=parseProgram(lines);
+    if(prog.length) return {type:"program", data:prog};
     throw new Error("Не удалось разобрать ввод как JSON, JSONL или программу");
   }
   if(Array.isArray(data)){
     if(data.length===0) return {type:"program", data:[]};
     const protoLike=data.every(function(r){
-      return r&&typeof r==="object"&&("op" in r)&&("tid" in r)&&(("cid" in r)||("i" in r));
+      return r&&typeof r==="object"&&("op" in r)&&(("tid" in r)||("cid" in r)||("i" in r));
     });
     if(protoLike) return {type:"protocol", data:data};
     const instrLike=data.every(function(r){
       return typeof r==="string"
         ||(Array.isArray(r)&&typeof r[0]==="string")
-        ||(r&&typeof r==="object"&&("op" in r));
+        ||(r&&typeof r==="object"&&("op" in r)&&!("tid" in r)&&!("cid" in r)&&!("i" in r));
     });
     if(instrLike) return {type:"program", data:normalizeProgram(data)};
     throw new Error("Массив смешанного вида: часть элементов — записи протокола, часть — инструкции");
   }
   if(data&&typeof data==="object"){
-    if(("op" in data)&&("tid" in data)&&("cid" in data)) return {type:"protocol", data:[data]};
+    if(("op" in data)&&(("tid" in data)||("cid" in data)||("i" in data))) return {type:"protocol", data:[data]};
+    for(const k of ["records","protocol","trace","log"]){
+      if(Array.isArray(data[k])) return {type:"protocol", data:data[k]};
+    }
     if("prog" in data) return detectImport(data.prog);
     const keys=Object.keys(data);
     const allArr=keys.length>0&&keys.every(function(k){return Array.isArray(data[k]);});
@@ -944,8 +950,19 @@ if(typeof module!=="undefined"&&module.exports){
   });
 
   /* ---------- Импорт ---------- */
+  function progToLines(prog){
+    var out=[];
+    for(var it of prog){
+      if(it.op==="__LABEL") out.push(it.label+":");
+      else out.push(it.op+(it.args&&it.args.length? " "+it.args.join(" "):""));
+    }
+    return out;
+  }
   function handleImportText(txt){
+    var rawLines=null;
     try{
+      var trimmed=String(txt).replace(/^\ufeff/,"").trim();
+      if(trimmed&&trimmed[0]!=="{"&&trimmed[0]!=="[") rawLines=trimmed.split(/\r?\n/).filter(function(l){return l.trim();});
       var res=detectImport(txt);
       if(res.type==="protocol"){
         var recs=coerceRecords(res.data);
@@ -954,11 +971,11 @@ if(typeof module!=="undefined"&&module.exports){
         setStatus("Похоже, это протокол: загружено "+recs.length+" записей в верификатор");
       } else {
         stopRun();
-        curProg=res.data;
+        curProg=(rawLines&&res.data.length===rawLines.length)? rawLines : progToLines(res.data);
         curProgName="(импорт)";
         machine=createMachine(res.data);
         document.querySelector('.tabbtn[data-tab="machine"]').click();
-        setStatus("Программа загружена: "+(Array.isArray(res.data)?res.data.length:0)+" строк");
+        setStatus("Программа загружена: "+res.data.length+" инструкций");
         render();
       }
     }catch(e){ setStatus("Импорт: "+e.message); }
