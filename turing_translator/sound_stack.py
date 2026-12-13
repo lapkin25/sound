@@ -27,10 +27,6 @@ ACCEPT_STATE = 'q_accept'
 # Слой 2. Геометрия кадра (чистые функции)
 # ─────────────────────────────────────────────────────────────
 
-# ─────────────────────────────────────────────────────────────
-# Слой 2. Геометрия кадра (чистые функции)
-# ─────────────────────────────────────────────────────────────
-
 def _check(K, D):
     """Кадр обязан иметь хотя бы поле ret: K, D >= 0, но K+D+1 >= 1."""
     if K < 0 or D < 0:
@@ -171,25 +167,21 @@ def move_fields(entry, direction, count, exit_state=None):
     if exit_state is None:
         exit_state = new_state('mvx')
     if count == 0:
-        if exit_state == entry:
-            return {}, exit_state
         program = {}
         for sym in POSITIONAL:
-            program[(entry, sym)] = (exit_state, sym, 0)
+            program[(entry, sym)] = (exit_state, None, 0)          # было: sym
         return program, exit_state
 
     program = {}
     u = [new_state('mv') for _ in range(count)]
     for sym in POSITIONAL:
-        program[(entry, sym)] = (u[0], sym, direction)
+        program[(entry, sym)] = (u[0], None, direction)            # было: sym
     for k, st in enumerate(u):
         for sym in POSITIONAL:
-            if k == count - 1:
-                program[(st, sym)] = (exit_state, sym, 0)      # посадка
-            else:
-                program[(st, sym)] = (u[k + 1], sym, direction)
+            program[(st, sym)] = ((exit_state, None, 0) if k == count - 1
+                                  else (u[k + 1], None, direction))  # было: sym
         for sym in CONTENT:
-            program[(st, sym)] = (st, sym, direction)
+            program[(st, sym)] = (st, None, direction)             # было: sym
     return program, exit_state
 
 
@@ -215,19 +207,113 @@ def move_rel(entry, from_field, to_field, exit_state=None):
 
 
 # ─────────────────────────────────────────────────────────────
+# Слой 3, часть 2. Скан конца кадра и запись констант
+# ─────────────────────────────────────────────────────────────
+
+ALL_SYMS = (MARK, SEP, ONE, CRUMB, BLANK)
+
+def scan_right_to_frame_end(entry, exit_state=None):
+    """
+    Скан вправо до границы текущего кадра.
+
+    Вход:  головка на MARK текущего кадра.
+    Метод: движение по содержимому; на каждом SEP — двухсимвольная
+        проверка правого соседа. Сосед MARK или BLANK → это SEP,
+        закрывающий поле ret, то есть граница кадра. Сосед ONE, SEP
+        или CRUMB → поле продолжается (SEP соседа — пустое поле).
+    Выход: exit_state, головка на SEP границы (наращивание пишет
+        новый кадр начиная с клетки справа от него).
+
+    Не знает размеров: позиция границы зависит от длин блоков и
+    статически не вычисляется — поэтому скан, а не move_fields.
+
+    Защита: MARK, BLANK или CRUMB под walk — потеря границы или
+    нарушение инварианта крошек → ERROR_STATE, а не тихая остановка.
+    """
+    if exit_state is None:
+        exit_state = new_state('scx')
+    walk = new_state('scw')
+    peek = new_state('scp')
+    program = {}
+    program[(entry, MARK)] = (walk, None, +1)
+    for sym in (SEP, ONE, CRUMB, BLANK):          # контракт нарушен
+        program[(entry, sym)] = (ERROR_STATE, sym, 0)
+    program[(walk, ONE)] = (walk, None, +1)
+    program[(walk, SEP)] = (peek, None, +1)
+    for sym in (MARK, CRUMB, BLANK):              # граница потеряна
+        program[(walk, sym)] = (ERROR_STATE, sym, 0)
+    for sym in (MARK, BLANK):                     # граница найдена
+        program[(peek, sym)] = (exit_state, sym, -1)
+    for sym in (ONE, SEP, CRUMB):                 # поле продолжается
+        program[(peek, sym)] = (walk, sym, 0)     # было: (walk, sym, +1)
+    return program, exit_state
+
+
+def write_cells(entry, cells, exit_state=None):
+    """
+    Запись последовательности символов cells, начиная с текущей клетки.
+    Запись безусловная: символ пишется, что бы ни стояло в клетке.
+
+    Два законных режима:
+      * наращивание стека: клетки правее стека пусты, каждая запись
+        идёт в BLANK — это основной путь CallPhase;
+      * дозаполнение пустого поля существующего кадра: первая клетка
+        — его закрывающий SEP, он перезаписывается, а в конце цепочки
+        выписывается заново. Для n единиц передавайте
+        write_cells(['1']*n + ['#']); при n == 0 — write_cells(['#']),
+        что оставляет кадр без изменений.
+    Выход: exit_state, головка на клетке справа от последней записанной.
+    cells == [] — тождественный переход, головка на месте.
+    """
+    if exit_state is None:
+        exit_state = new_state('wcx')
+    if not cells:
+        program = {}
+        for sym in ALL_SYMS:
+            program[(entry, sym)] = (exit_state, None, 0)   # было: (exit_state, sym, 0)
+        return program, exit_state
+    program = {}
+    st = entry
+    for k, sym in enumerate(cells):
+        nxt = exit_state if k == len(cells) - 1 else new_state('wc')
+        for cur in ALL_SYMS:                      # пишем, не глядя
+            program[(st, cur)] = (nxt, sym, +1)
+        st = nxt
+    return program, exit_state
+
+
+def write_unary_const(entry, n, exit_state=None):
+    """
+    Записать n единиц, начиная с текущей клетки; головка уходит на
+    клетку правее последней единицы. n == 0 — тождественный переход.
+
+    ВНИМАНИЕ: закрывающий SEP в запись не входит. При наращивании его
+    дописывает следующий write_cells; при дозаполнении пустого поля
+    собирайте цепочку как write_cells(['1']*n + ['#']) — иначе
+    перезаписанный закрывающий SEP останется невосстановленным.
+    """
+    return write_cells(entry, [ONE] * n, exit_state)
+
+
+# ─────────────────────────────────────────────────────────────
 # Слой 4. FrameEndPhase — запоминание границы кадра
 # ─────────────────────────────────────────────────────────────
 
 class FrameEndPhase:
     """
-    Скан вправо до границы кадра; позиция границы запоминается
-    в состоянии, к которому вернутся фазы наращивания/стирания.
+    Скан вправо до границы кадра; граница запоминается в состоянии.
 
-    .__init__(K, D, exit_state)
-    .program   — таблица переходов
-    .entry     — входное состояние
-    .boundary_state — состояние-позиция на границе (для CallPhase)
+    Уточнение к скелету: запоминание действует только на время
+    немедленного продолжения — позиция границы зависит от длин
+    полей, и вернуться в boundary_state позже можно лишь повторным
+    сканом (так и будет внутри цикла CALL: одна итерация — один скан).
     """
+    def __init__(self, entry=None, exit_state=None):
+        if entry is None:
+            entry = new_state('fe')
+        self.entry = entry
+        self.program, self.boundary_state = \
+            scan_right_to_frame_end(entry, exit_state)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -398,7 +484,87 @@ def test_layer3_nav():
     _, h, _ = run_steps(prog, 'q0', holed, 0)
     assert h == 4                          # s0 → ret, дырка пройдена
 
+    tp, h, _ = run_steps(prog, 'q0', holed, 0)
+    assert h == 4
+    assert tp == holed, f'nav polluted tape: added {set(tp) - set(holed)}'   # новая строка
+
     print('layer 3 part 1 (navigation): ok')
+
+
+# ─────────────────────────────────────────────────────────────
+# Тесты части 2
+# ─────────────────────────────────────────────────────────────
+
+def test_layer3_scan_write():
+    # стек: дом [1,1,1] + кадр f [2,0,1] + кадр g [0,0,0]
+    cells = make_frame([1, 1, 1]) + make_frame([2, 0, 1]) + make_frame([0, 0, 0])
+    tape = tape_from_cells(cells)
+
+    prog, ex = scan_right_to_frame_end('q0')
+
+    # от дома: граница дом|f — SEP с индексом 6
+    _, h, s = run_steps(prog, 'q0', tape, 0)
+    assert (h, s) == (6, ex)
+
+    # от f: граница f|g — SEP с индексом 13 (не дальше!)
+    _, h, s = run_steps(prog, 'q0', tape, 7)
+    assert (h, s) == (13, ex)
+
+    # стек из одного дома: граница на SEP с индексом 6, правее пусто
+    tape0 = tape_from_cells(make_frame([1, 1, 1]))
+    _, h, s = run_steps(prog, 'q0', tape0, 0)
+    assert (h, s) == (6, ex)
+
+    # вырожденный кадр K=D=0: '$ #' — граница на SEP с индексом 1
+    tape1 = tape_from_cells([MARK, SEP])
+    _, h, s = run_steps(prog, 'q0', tape1, 0)
+    assert (h, s) == (1, ex)
+
+    # пустые поля внутри: кадр [0,2,0] — граница на SEP с индексом 5
+    tape2 = tape_from_cells(make_frame([0, 2, 0]))
+    _, h, s = run_steps(prog, 'q0', tape2, 0)
+    assert (h, s) == (5, ex)
+
+    # негативный: потеря границы (BLANK под walk) → q_error
+    _, h, s = run_steps(prog, 'q0', {0: MARK}, 0)
+    assert s == ERROR_STATE
+
+    # ── запись констант ──
+    # append трёх единиц в пустую область
+    p, ex = write_unary_const('q0', 3)
+    tp, h, s = run_steps(p, 'q0', {}, 0)
+    assert tp == {0: ONE, 1: ONE, 2: ONE} and h == 3 and s == ex
+
+    # n == 0 — тождественный переход
+    p, ex = write_unary_const('q0', 0)
+    tp, h, s = run_steps(p, 'q0', {}, 5)
+    assert tp == {} and h == 5 and s == ex
+
+    # write_cells со смешанным содержимым: SEP 1 1 SEP
+    p, ex = write_cells('q0', [SEP, ONE, ONE, SEP])
+    tp, h, s = run_steps(p, 'q0', {}, 0)
+    assert tp == {0: SEP, 1: ONE, 2: ONE, 3: SEP} and h == 4 and s == ex
+
+    # дозаполнение пустого поля: кадр [0,0,0] → [0,0,2]
+    # (перезапись закрывающего SEP и выписывание нового)
+    tape = tape_from_cells(make_frame([0, 0, 0]))
+    p_nav, nav_ex = go_to_field('q0', 2)              # SEP с индексом 2
+    p_wr, wr_ex = write_cells('w0', [ONE, ONE, SEP])
+    program = dict(p_nav)
+    program.update(p_wr)
+    for sym in POSITIONAL:
+        program[(nav_ex, sym)] = ('w0', sym, +1)
+    tp, h, s = run_steps(program, 'q0', tape, 0)
+    assert tp == tape_from_cells(make_frame([0, 0, 2]))
+    assert h == 6 and s == wr_ex
+
+    # FrameEndPhase ведёт себя как скан и отдаёт boundary_state
+    fe = FrameEndPhase()
+    _, h, s = run_steps(fe.program, fe.entry, tape_from_cells(
+        make_frame([1, 1, 1]) + make_frame([2, 0, 1])), 0)
+    assert (h, s) == (6, fe.boundary_state)
+
+    print('layer 3 part 2 (scan + write): ok')
 
 
 
@@ -408,4 +574,5 @@ if __name__ == '__main__':
 #    test_negative()
     test_layer2()
     test_layer3_nav()
+    test_layer3_scan_write()
     print('sound_stack: all tests passed')
