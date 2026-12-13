@@ -467,9 +467,68 @@ class FrameEndPhase:
             scan_right_to_frame_end(entry, exit_state)
 
 
+
+
 # ─────────────────────────────────────────────────────────────
 # Слой 5. CallPhase — рост стека вправо
 # ─────────────────────────────────────────────────────────────
+
+
+def append_sep(entry, exit_state=None):
+    """
+    Дописать разделитель в конец стека.
+
+    Вход:  головка на любой клетке стека (позиционной или содержимом).
+    Действие: пройти вправо до первой BLANK (конец стека) и записать
+        там SEP. Головка остаётся на записанном SEP — позиционная
+        клетка, готовая к следующему макросу.
+    Выход: exit_state, головка на новом SEP.
+
+    Инварианты: в стеке нет дыр (дыра читалась бы концом стека, и
+    разделитель лёг бы внутрь стека); к моменту вызова живых крошек
+    нет — walk проходит 'x' молча лишь на всякий случай.
+    """
+    if exit_state is None:
+        exit_state = new_state('asx')
+    walk = new_state('asw')
+    program = {}
+    for sym in (MARK, SEP, ONE, CRUMB):
+        program[(entry, sym)] = (walk, None, +1)
+    program[(entry, BLANK)] = (ERROR_STATE, BLANK, 0)   # вход вне стека
+    for sym in (MARK, SEP, ONE, CRUMB):
+        program[(walk, sym)] = (walk, None, +1)
+    program[(walk, BLANK)] = (exit_state, SEP, 0)       # конец стека: пишем
+    return program, exit_state
+
+
+def scan_left_to_mark(entry, exit_state=None):
+    """
+    Вернуться к маркеру нарастающего кадра.
+
+    Вход:  головка на SEP (свежий разделитель) или содержимом
+        нарастающего кадра.
+    Действие: идти влево до первого MARK. Нарастающий кадр содержит
+        ровно один '$' — свой, поэтому первый MARK слева гарантированно
+        его маркер, а не маркер вызывающего.
+    Выход: exit_state, головка на MARK нарастающего кадра.
+
+    MARK на входе — уже на месте, тождественный переход. BLANK под
+    walk — дыра в стеке → ERROR_STATE.
+    """
+    if exit_state is None:
+        exit_state = new_state('slx')
+    walk = new_state('slw')
+    program = {}
+    program[(entry, MARK)] = (exit_state, None, 0)
+    for sym in (SEP, ONE, CRUMB):
+        program[(entry, sym)] = (walk, None, -1)
+    program[(entry, BLANK)] = (ERROR_STATE, BLANK, 0)
+    for sym in (SEP, ONE, CRUMB):
+        program[(walk, sym)] = (walk, None, -1)
+    program[(walk, MARK)] = (exit_state, None, 0)
+    program[(walk, BLANK)] = (ERROR_STATE, BLANK, 0)
+    return program, exit_state
+
 
 class CallPhase:
     """
@@ -834,6 +893,115 @@ def test_layer3_copy():
     print('layer 3 part 4 (copy): ok')
 
 
+def test_layer5_append_sep():
+    # стек: дом [1,1,1] + кадр f [2,0,1]; клетки 0..13, первая пустота — 14
+    cells = make_frame([1, 1, 1]) + make_frame([2, 0, 1])
+    tape = tape_from_cells(cells)
+    p, ex = append_sep('q0')
+
+    tp, h, s = run_steps(p, 'q0', tape, 0)
+    assert (h, s) == (14, ex), (h, s, ex)
+    assert tp == {**tape, 14: SEP}, sorted(tp)
+
+    # второй append подряд (вход уже на SEP): следующий SEP на 15
+    tp, h, s = run_steps(p, 'q0', tp, 14)
+    assert (h, s) == (15, ex), (h, s, ex)
+    assert tp == {**tape, 14: SEP, 15: SEP}, sorted(tp)
+
+    # вход с содержимого — тоже доходит
+    tp, h, s = run_steps(p, 'q0', tape, 3)
+    assert (h, s) == (14, ex) and tp == {**tape, 14: SEP}
+
+    # стек из одного вырожденного кадра '$ #': append на клетку 2
+    tp, h, s = run_steps(p, 'q0', tape_from_cells([MARK, SEP]), 0)
+    assert (h, s) == (2, ex) and tp == {0: MARK, 1: SEP, 2: SEP}
+
+    # негативы: вход на пустоте за стеком / на пустой ленте → q_error
+    _, _, s = run_steps(p, 'q0', tape, 14); assert s == ERROR_STATE
+    _, _, s = run_steps(p, 'q0', {}, 5);    assert s == ERROR_STATE
+
+    # ── scan_left_to_mark ──
+    growing = tape_from_cells(make_frame([1, 1, 1]) + [MARK, ONE])
+    ps, sex = scan_left_to_mark('s0')
+    tp, h, s = run_steps(ps, 's0', growing, 8)
+    assert (h, s) == (7, sex), (h, s, ex)
+    assert tp == growing                              # лента не тронута
+
+    # вход уже на MARK — тождественный переход
+    tp, h, s = run_steps(ps, 's0', growing, 7)
+    assert (h, s) == (7, sex) and tp == growing
+
+    # длинный нарастающий кадр: маркер на 7, вход с последнего SEP (12)
+    growing2 = tape_from_cells(make_frame([2, 0, 1]) + [MARK, ONE, ONE, SEP, ONE, SEP])
+    tp, h, s = run_steps(ps, 's0', growing2, 12)
+    assert (h, s) == (7, sex), (h, s, ex)
+    assert tp == growing2
+    _, _, s = run_steps(ps, 's0', {}, 3); assert s == ERROR_STATE
+
+    # ── композиция: копия → append → возврат к следующему источнику ──
+    # дом [2,0,1]: K=1,D=1,F=3; s0@0(2 ед.), T0@3(пуст), ret@4(1 ед.), закр.@6
+    caller = tape_from_cells(make_frame([2, 0, 1]))
+
+    # подфаза 1 CallPhase: сдать маркер в конец стека (клетка 7)
+    def put_mark(entry, exit_state):
+        walk = new_state('pmw')
+        program = {}
+        for sym in (MARK, SEP, ONE, CRUMB):
+            program[(entry, sym)] = (walk, None, +1)
+            program[(walk, sym)] = (walk, None, +1)
+        program[(walk, BLANK)] = (exit_state, MARK, 0)
+        return program, exit_state
+    pm, _ = put_mark('m0', 'm_done')
+    t0, _, _ = run_steps(pm, 'm0', caller, 0)
+    assert t0 == {**caller, 7: MARK}, sorted(t0)
+
+    pc, cex = copy_block_with_crumb('c0')
+    pa, aex = append_sep('a0')
+    psl, sex2 = scan_left_to_mark('sl0')
+    pmv, mvex = move_fields('mv0', -1, 3 - 0)   # F_c − i = 3 → позиция поля 1
+    program = {}
+    for d in (pc, pa, psl, pmv):
+        program.update(d)
+    for sym in (MARK, SEP):
+        program[(cex, sym)] = ('a0', None, 0)
+    for sym in (SEP, ONE):
+        program[(aex, sym)] = ('sl0', None, 0)  # ← move 0: вход скана уже на SEP
+    for sym in (MARK, SEP):
+        program[(sex2, sym)] = ('mv0', None, 0) # ← move 0: контракт move_fields
+
+    # источник 0 (s0, 2 ед.): копия на 8,9; SEP на 10; возврат к T0@3
+    tp, h, s = run_steps(program, 'c0', t0, 0)
+    assert (h, s) == (3, mvex), (h, s, mvex)
+    assert tp == {**caller, 7: MARK, 8: ONE, 9: ONE, 10: SEP}, sorted(tp)
+
+    # источник 1 (пустой T0@3): SEP на 11; возврат к ret@4
+    pmv2, mvex2 = move_fields('mv0', -1, 3 - 1)  # F_c − i = 2 → поле 2
+    program.update(pmv2)
+    for sym in (MARK, SEP):
+        program[(sex2, sym)] = ('mv0', None, 0)
+    tp, h, s = run_steps(program, 'c0', tp, 3)
+    assert (h, s) == (4, mvex2), (h, s, mvex2)
+    assert tp == {**caller, 7: MARK, 8: ONE, 9: ONE, 10: SEP, 11: SEP}, sorted(tp)
+
+    # источник 2 (ret@4, 1 ед.): копия на 12; SEP на 13; возврат к закр.@6
+    pmv3, mvex3 = move_fields('mv0', -1, 3 - 2)  # F_c − i = 1 → закрывающий SEP
+    program.update(pmv3)
+    for sym in (MARK, SEP):
+        program[(sex2, sym)] = ('mv0', None, 0)
+    tp, h, s = run_steps(program, 'c0', tp, 4)
+    assert (h, s) == (6, mvex3), (h, s, mvex3)
+    assert tp == {**caller, 7: MARK, 8: ONE, 9: ONE, 10: SEP,
+                  11: SEP, 12: ONE, 13: SEP}, sorted(tp)
+
+    # скелет слотов готов; из закрывающего SEP — D_f подряд append_sep (темпы)
+    for _ in range(1):                            # D_f = 1
+        tp, h, s = run_steps(pa, 'a0', tp, h)
+    assert h == 14 and tp[14] == SEP, (h, tp)
+
+    assert not any(c == CRUMB for c in tp.values())
+    print('layer 5 part 0 (append_sep + scan_left_to_mark): ok')
+
+
 if __name__ == '__main__':
 #    test_fixed_cases()
 #    test_random()
@@ -843,4 +1011,5 @@ if __name__ == '__main__':
     test_layer3_scan_write()
     test_layer3_erase()
     test_layer3_copy()
+    test_layer5_append_sep()
     print('sound_stack: all tests passed')
