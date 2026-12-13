@@ -470,24 +470,12 @@ class FrameEndPhase:
 
 
 # ─────────────────────────────────────────────────────────────
-# Слой 5. CallPhase — рост стека вправо
+# Слой 5, часть 0. Аппенд-макросы наращивания
 # ─────────────────────────────────────────────────────────────
 
-
 def append_sep(entry, exit_state=None):
-    """
-    Дописать разделитель в конец стека.
-
-    Вход:  головка на любой клетке стека (позиционной или содержимом).
-    Действие: пройти вправо до первой BLANK (конец стека) и записать
-        там SEP. Головка остаётся на записанном SEP — позиционная
-        клетка, готовая к следующему макросу.
-    Выход: exit_state, головка на новом SEP.
-
-    Инварианты: в стеке нет дыр (дыра читалась бы концом стека, и
-    разделитель лёг бы внутрь стека); к моменту вызова живых крошек
-    нет — walk проходит 'x' молча лишь на всякий случай.
-    """
+    """Дописать '#' в конец стека. Вход: любая клетка стека.
+    Выход: exit_state, головка на свежем SEP."""
     if exit_state is None:
         exit_state = new_state('asx')
     walk = new_state('asw')
@@ -497,57 +485,151 @@ def append_sep(entry, exit_state=None):
     program[(entry, BLANK)] = (ERROR_STATE, BLANK, 0)   # вход вне стека
     for sym in (MARK, SEP, ONE, CRUMB):
         program[(walk, sym)] = (walk, None, +1)
-    program[(walk, BLANK)] = (exit_state, SEP, 0)       # конец стека: пишем
+    program[(walk, BLANK)] = (exit_state, SEP, 0)
     return program, exit_state
 
 
 def scan_left_to_mark(entry, exit_state=None):
-    """
-    Вернуться к маркеру нарастающего кадра.
-
-    Вход:  головка на SEP (свежий разделитель) или содержимом
-        нарастающего кадра.
-    Действие: идти влево до первого MARK. Нарастающий кадр содержит
-        ровно один '$' — свой, поэтому первый MARK слева гарантированно
-        его маркер, а не маркер вызывающего.
-    Выход: exit_state, головка на MARK нарастающего кадра.
-
-    MARK на входе — уже на месте, тождественный переход. BLANK под
-    walk — дыра в стеке → ERROR_STATE.
-    """
+    """Вернуться к маркеру нарастающего кадра: первый '$' слева.
+    Нарастающий кадр содержит ровно один свой '$', двусмысленности нет."""
     if exit_state is None:
         exit_state = new_state('slx')
     walk = new_state('slw')
     program = {}
-    program[(entry, MARK)] = (exit_state, None, 0)
+    program[(entry, MARK)] = (exit_state, None, 0)      # уже на месте
     for sym in (SEP, ONE, CRUMB):
         program[(entry, sym)] = (walk, None, -1)
     program[(entry, BLANK)] = (ERROR_STATE, BLANK, 0)
     for sym in (SEP, ONE, CRUMB):
         program[(walk, sym)] = (walk, None, -1)
     program[(walk, MARK)] = (exit_state, None, 0)
-    program[(walk, BLANK)] = (ERROR_STATE, BLANK, 0)
+    program[(walk, BLANK)] = (ERROR_STATE, BLANK, 0)    # дыра в стеке
     return program, exit_state
+
+
+def append_mark(entry, exit_state=None):
+    """Пройти до конца стека и записать там '$' нового кадра.
+    Головка остаётся на новом MARK."""
+    if exit_state is None:
+        exit_state = new_state('amx')
+    walk = new_state('amw')
+    program = {}
+    for sym in (MARK, SEP, ONE, CRUMB):
+        program[(entry, sym)] = (walk, None, +1)
+    program[(entry, BLANK)] = (ERROR_STATE, BLANK, 0)
+    for sym in (MARK, SEP, ONE, CRUMB):
+        program[(walk, sym)] = (walk, None, +1)
+    program[(walk, BLANK)] = (exit_state, MARK, 0)
+    return program, exit_state
+
+
+
+# ─────────────────────────────────────────────────────────────
+# Слой 5. CallPhase — рост стека вправо
+# ─────────────────────────────────────────────────────────────
+
+def _wire(program, from_state, rules):
+    """Прошить переходы с проверкой конфликтов на этапе сборки."""
+    for sym, rule in rules.items():
+        assert (from_state, sym) not in program, \
+            f'конфликт правил: {(from_state, sym)}'
+        program[(from_state, sym)] = rule
 
 
 class CallPhase:
     """
-    CALL i, f. Вход: головка на '$' вызывающего, вершины стека значений
-    — в темпах. Выход: головка на '$' нового кадра (вход тела f).
+    CALL i, f. Вход: головка на '$' вызывающего; аргументы лежат
+    в темпах T_0..T_{n_args-1} вызывающего. Выход: головка на '$'
+    нового кадра (компилятор ставит exit_state = вход тела f).
 
-    Подфазы:
-      1. копирование n_args аргументов из темпов в слоты нового кадра
-         (в порядке возрастания номеров; разделители нового кадра
-         пишутся ПОСЛЕ копирования — приёмники не зависят от длин
-         уже скопированных блоков);
-      2. наращивание: MARK, разделители под K_f слотов, D_f пустых
-         темпов, ret = i+1 через write_unary_const;
-      3. передача управления: переход в entry тела f (подставляет
-         компилятор через exit_state).
+    Порядок сборки нового кадра (наращивание всегда в конец стека):
+      MARK  [копия T_0  SEP] ...   K_f слотов; слот без аргумента —
+        только SEP; аргумент слота i берётся из темпа T_i вызывающего
+      SEP × D_f                    пустые темпы
+      1^(i+1) SEP                  адрес возврата = call_index + 1
+    затем посадка на новый MARK: move_fields(−1, F_f).
 
-    .__init__(K_c, D_c, K_f, D_f, n_args, call_index, exit_state)
-    .program, .entry
+    MARK пишется первым: копировальный макрос ищет конец стека,
+    скелет обязан стоять на его месте до первой копии. Разделители
+    пишутся по одному после каждой копии — вставка «задним числом»
+    между блоками переменной длины статически не считается.
+    Возврат к следующему источнику: scan_left_to_mark до растущего
+    MARK, затем move_fields(−1, F_c − g + 1) к позиции темпа g
+    (все счётчики — константы компиляции).
     """
+    def __init__(self, K_c, D_c, K_f, D_f, n_args, call_index, exit_state=None):
+        if exit_state is None:
+            exit_state = new_state('cal')
+        assert 0 <= n_args <= K_f, f'n_args={n_args} вне [0, {K_f}]'
+        assert n_args <= D_c, f'n_args={n_args} > темпов D_c={D_c}'
+        assert call_index >= 0
+        F_c = frame_field_count(K_c, D_c)
+        F_f = frame_field_count(K_f, D_f)
+        program = {}
+
+        # контракт входа: только '$'
+        entry = new_state('cle')
+        guard = new_state('clg')
+        _wire(program, entry, {MARK: (guard, None, 0),
+                               SEP: (ERROR_STATE, SEP, 0),
+                               ONE: (ERROR_STATE, ONE, 0),
+                               CRUMB: (ERROR_STATE, CRUMB, 0),
+                               BLANK: (ERROR_STATE, BLANK, 0)})
+
+        # подфаза 0: до конца стека, MARK нового кадра
+        p_am, cur = append_mark(guard)
+        program.update(p_am)                       # cur: на новом MARK
+
+        # подфаза 1: слоты
+        for i in range(K_f):
+            if i < n_args:
+                g = temp_field(K_c, D_c, i)        # источник — темп T_i
+                mv, mvx = move_fields(cur, -1, F_c - g + 1)
+                program.update(mv)
+                cp, cpx = copy_block_with_crumb(mvx)
+                program.update(cp)
+                ap, apx = append_sep(cpx)          # SEP сразу за копией
+                program.update(ap)
+                sl, slx = scan_left_to_mark(apx)   # назад к растущему MARK
+                program.update(sl)
+                cur = slx
+            else:
+                ap, apx = append_sep(cur)          # пустой слот
+                program.update(ap)
+                cur = apx
+
+        # подфаза 2: D_f пустых темпов
+        for _ in range(D_f):
+            ap, apx = append_sep(cur)
+            program.update(ap)
+            cur = apx
+
+        # подфаза 3: ret = i+1 единиц и закрывающий SEP — в конец стека.
+        # Позиция головки зависит от последнего элемента скелета:
+        # scan_left_to_mark оставляет её на MARK растущего кадра,
+        # append_sep — на последнем SEP. В обоих случаях идём вправо
+        # до первой BLANK (walk, а не один шаг) и пишем ret там.
+        rw_walk = new_state('clw')
+        for sym in (MARK, SEP, ONE, CRUMB):
+            _wire(program, cur, {sym: (rw_walk, None, +1)})
+        _wire(program, cur, {BLANK: (ERROR_STATE, BLANK, 0)})
+        for sym in (MARK, SEP, ONE, CRUMB):
+            _wire(program, rw_walk, {sym: (rw_walk, None, +1)})
+        rw = new_state('clr')
+        _wire(program, rw_walk, {BLANK: (rw, None, 0)})   # конец стека: писать здесь
+        wr, wrx = write_cells(rw, [ONE] * (call_index + 1) + [SEP])
+        program.update(wr)
+
+        # шаг влево за закрывающий SEP и посадка на новый MARK
+        back = new_state('clb')
+        _wire(program, wrx, {BLANK: (back, None, -1)})
+        mv2, mv2x = move_fields(back, -1, F_f)
+        program.update(mv2)
+        _wire(program, mv2x, {MARK: (exit_state, None, 0)})
+
+        self.entry = entry
+        self.program = program
+        self.exit_state = exit_state
 
 
 # ─────────────────────────────────────────────────────────────
@@ -590,8 +672,40 @@ def build_ret(K_f, D_f, K_c, D_c, dst_temp, continuations):
 # Слой 7. Self-тесты
 # ─────────────────────────────────────────────────────────────
 
+def frame_fields(tape, mark_pos, K, D):
+    """{idx: (позиционная клетка, число единиц)} для кадра с '$' в mark_pos."""
+    F = K + D + 1
+    out = {}
+    pos = mark_pos
+    for f in range(F):
+        j, n = pos + 1, 0
+        while tape.get(j, BLANK) == ONE:
+            n += 1
+            j += 1
+        out[f] = (pos, n)
+        pos = j                       # SEP после поля f — позиция поля f+1
+    return out
+
+
 def oracle_call(tape, head, K_c, D_c, K_f, D_f, n_args, call_index):
-    """Питоновская симуляция CALL — оракул для сверки."""
+    """Питоновская симуляция CALL. head — клетка '$' вызывающего.
+    → (новая лента, клетка '$' нового кадра)."""
+    nt = dict(tape)
+    cf = frame_fields(nt, head, K_c, D_c)
+    closing = cf[K_c + D_c][0] + cf[K_c + D_c][1] + 1
+    e = closing + 1
+    while nt.get(e, BLANK) != BLANK:
+        e += 1
+    cells = [MARK]
+    for i in range(K_f):
+        if i < n_args:
+            cells += [ONE] * cf[temp_field(K_c, D_c, i)][1]
+        cells += [SEP]
+    cells += [SEP] * D_f + [ONE] * (call_index + 1) + [SEP]
+    for k, c in enumerate(cells):
+        nt[e + k] = c
+    return nt, e
+
 
 def oracle_ret(tape, head, K_f, D_f, K_c, D_c, dst_temp, call_index):
     """Питоновская симуляция RET — оракул для сверки."""
@@ -1002,6 +1116,74 @@ def test_layer5_append_sep():
     print('layer 5 part 0 (append_sep + scan_left_to_mark): ok')
 
 
+def test_layer5_call():
+    def check_call(tape, head, K_c, D_c, K_f, D_f, n_args, ci, tag):
+        ph = CallPhase(K_c, D_c, K_f, D_f, n_args, ci, exit_state='body')
+        tp, h, s = run_steps(ph.program, ph.entry, tape, head)
+        ot, oh = oracle_call(tape, head, K_c, D_c, K_f, D_f, n_args, ci)
+        assert s == 'body', (tag, s)
+        assert (h, tp) == (oh, ot), (tag, h, oh)
+        assert not any(c == CRUMB for c in tp.values()), tag
+        return tp, h
+
+    def end_of_stack(tape):
+        e = max(tape) + 1
+        while tape.get(e, BLANK) != BLANK:
+            e += 1
+        return e
+
+    # A: CALL f(K_f=2, D_f=1) с двумя аргументами; ручная сверка скелета
+    tape = tape_from_cells(make_frame([0, 1, 1, 2, 0]))   # s0,s1,T0,T1,ret
+    tp, h = check_call(tape, 0, 2, 2, 2, 1, 2, 0, 'A')
+    assert tp == {**tape, 10: MARK, 11: ONE, 12: SEP, 13: ONE, 14: ONE,
+                  15: SEP, 16: SEP, 17: ONE, 18: SEP}, sorted(tp)
+
+    # B: n_args=0, ret=4; слоты и темп — пары соседних разделителей
+    tape = tape_from_cells(make_frame([1, 0, 0, 0, 1]))
+    e = end_of_stack(tape)
+    tp, h = check_call(tape, 0, 2, 2, 2, 1, 0, 3, 'B')
+    exp = dict(tape)
+    exp[e], exp[e+1], exp[e+2], exp[e+3] = MARK, SEP, SEP, SEP
+    for k in range(4, 8):
+        exp[e + k] = ONE
+    exp[e + 8] = SEP
+    assert tp == exp, sorted(tp)
+
+    # C: цепочка из трёх CALL, каждый кадр становится вызывающим
+    tape = tape_from_cells(make_frame([0, 1, 1, 2, 0]))
+    tp, h = check_call(tape, 0, 2, 2, 2, 1, 2, 0, 'C1')
+    tp, h = check_call(tp, h, 2, 1, 1, 2, 1, 1, 'C2')   # T0' пуст → пустой слот
+    tp, h = check_call(tp, h, 1, 2, 1, 0, 0, 2, 'C3')
+
+    # D: вырожденный вызываемый K_f=D_f=0: '$ 1 #'
+    tape = tape_from_cells(make_frame([1, 0, 0, 0, 1]))
+    e = end_of_stack(tape)
+    tp, h = check_call(tape, 0, 2, 2, 0, 0, 0, 0, 'D')
+    assert tp == {**tape, e: MARK, e+1: ONE, e+2: SEP} and h == e
+
+    # E: негативы — вход не на '$' и пустая лента → q_error
+    ph = CallPhase(2, 2, 2, 1, 2, 0)
+    _, _, s = run_steps(ph.program, ph.entry,
+                        tape_from_cells(make_frame([0, 1, 1, 2, 0])), 1)
+    assert s == ERROR_STATE
+    _, _, s = run_steps(ph.program, ph.entry, {}, 0)
+    assert s == ERROR_STATE
+
+    # R: машина ↔ оракул на случайных геометриях
+    import random
+    random.seed(42)
+    for t in range(150):
+        K_c, D_c = random.randint(0, 3), random.randint(0, 3)
+        K_f, D_f = random.randint(0, 3), random.randint(0, 2)
+        n_args = random.randint(0, min(D_c, K_f))
+        ci = random.randint(0, 3)
+        counts = [random.randint(0, 3) for _ in range(K_c + D_c + 1)]
+        check_call(tape_from_cells(make_frame(counts)), 0,
+                   K_c, D_c, K_f, D_f, n_args, ci, f'R{t}')
+
+    print('layer 5 (CallPhase): ok')
+
+
 if __name__ == '__main__':
 #    test_fixed_cases()
 #    test_random()
@@ -1012,4 +1194,5 @@ if __name__ == '__main__':
     test_layer3_erase()
     test_layer3_copy()
     test_layer5_append_sep()
+    test_layer5_call()
     print('sound_stack: all tests passed')
