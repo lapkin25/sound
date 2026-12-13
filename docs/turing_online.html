@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Эмулятор машины Тьюринга</title>
+<style>
+:root { --bg:#f7f7f9; --panel:#fff; --ink:#222; --accent:#4a67d8; --line:#e2e2ea; }
+* { box-sizing: border-box; }
+body { margin:0; font-family:'Segoe UI', system-ui, sans-serif; background:var(--bg); color:var(--ink); }
+header { padding:14px 22px; border-bottom:1px solid var(--line); background:#fff; }
+header h1 { margin:0; font-size:20px; }
+header p { margin:4px 0 0; color:#666; font-size:13px; }
+main { display:flex; gap:16px; padding:16px; align-items:flex-start; flex-wrap:wrap; }
+section { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; }
+#programPane { flex:1 1 420px; min-width:360px; }
+#machinePane { flex:2 1 560px; min-width:480px; }
+h2 { font-size:15px; margin:0 0 8px; }
+textarea { width:100%; height:260px; font-family:ui-monospace, Consolas, monospace; font-size:13px;
+  padding:8px; border:1px solid var(--line); border-radius:8px; resize:vertical; white-space:pre; }
+textarea:focus { outline:2px solid var(--accent); }
+.row { display:flex; gap:8px; align-items:center; margin-top:8px; flex-wrap:wrap; }
+button { border:1px solid var(--line); background:#fff; border-radius:8px; padding:7px 14px;
+  font-size:13px; cursor:pointer; }
+button:hover { border-color:var(--accent); }
+button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+button:disabled { opacity:.5; cursor:default; }
+select, input[type=range] { font-size:13px; }
+.msg { font-size:13px; margin-top:8px; min-height:18px; }
+.msg.ok { color:#1c7a2e; } .msg.err { color:#b3261e; }
+#tapeBox { overflow-x:auto; padding:14px 6px; border:1px solid var(--line); border-radius:8px; background:#fbfbfd; }
+#tapeRow, #idxRow { display:inline-block; white-space:nowrap; font-family:ui-monospace, monospace; }
+#tapeRow { font-size:20px; }
+#idxRow { font-size:10px; color:#999; }
+#idxRow span { display:inline-block; width:26px; text-align:center; }
+.cell { display:inline-block; width:26px; height:32px; line-height:32px; text-align:center;
+  border-right:1px solid #e8e8f0; color:#333; }
+.cell.blank { color:#c3c3cf; }
+.cell.head { background:var(--accent); color:#fff; border-radius:4px; }
+.status { display:flex; gap:18px; flex-wrap:wrap; margin-top:10px; font-size:13px; }
+.status b { font-family:ui-monospace, monospace; }
+table.rules { border-collapse:collapse; font-size:12px; margin-top:8px; width:100%; }
+table.rules td, table.rules th { border:1px solid var(--line); padding:3px 7px; text-align:left; }
+table.rules tr.active { background:#e8ecff; }
+#logBox { max-height:260px; overflow-y:auto; border:1px solid var(--line); border-radius:8px; margin-top:8px; }
+#logTable { border-collapse:collapse; font-size:12px; width:100%; }
+#logTable th { position:sticky; top:0; background:#fff; }
+#logTable td, #logTable th { border-bottom:1px solid var(--line); padding:3px 7px; text-align:left; white-space:nowrap; }
+.help { font-size:12.5px; color:#555; line-height:1.5; margin-top:10px; border-top:1px dashed var(--line); padding-top:8px; }
+code { background:#eef0f7; padding:1px 5px; border-radius:4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Эмулятор машины Тьюринга</h1>
+  <p>Начальное состояние — q1, конечное — q0; каретка стартует на первом символе ленты.</p>
+</header>
+<main>
+<section id="programPane">
+  <h2>Программа</h2>
+  <div class="row"><label>Пример: <select id="exampleSel"></select></label></div>
+  <textarea id="prog" spellcheck="false"></textarea>
+  <div class="row">
+    <button id="buildBtn" class="primary">Собрать</button>
+    <button id="stepBtn">Шаг</button>
+    <button id="runBtn">Запуск</button>
+    <button id="resetBtn">Сброс</button>
+    <label>скорость <input type="range" id="speed" min="1" max="60" value="30"></label>
+  </div>
+  <div id="msg" class="msg"></div>
+  <h2 style="margin-top:14px">Правила</h2>
+  <table class="rules" id="rulesTable"></table>
+  <div class="help">
+    Формат правила: <code>состояние,символ &gt; запись,сдвиг,новое_состояние</code>,
+    например <code>q1,1 &gt; 1,R,q1</code>. Сдвиг: <code>L</code> — влево, <code>R</code> — вправо,
+    <code>N</code> — на месте. <code>_</code> — пустой символ. Символ <code>*</code> в левой части —
+    «любой непустой символ» (явные правила имеют приоритет), в правой — «записать тот же символ, что прочитан».
+    Первая строка без <code>&gt;</code> (после комментариев) — содержимое ленты; каретка встаёт на её первый символ.
+    Комментарии: строки, начинающиеся с <code>#</code>, <code>;</code> или <code>//</code>.
+    Останов — при входе в состояние <code>q0</code>; если для пары (состояние, символ) правила нет — останов с ошибкой.
+    Лента расширяется в обе стороны, лимит — 1&nbsp;000&nbsp;000 шагов.
+  </div>
+</section>
+<section id="machinePane">
+  <h2>Лента</h2>
+  <div id="tapeBox"><div id="tapeRow"></div><br><div id="idxRow"></div></div>
+  <div class="status">
+    <div>Состояние: <b id="stState">—</b></div>
+    <div>Шаг: <b id="stSteps">0</b></div>
+    <div>Головка: <b id="stHead">0</b></div>
+  </div>
+  <div id="msg2" class="msg"></div>
+  <h2 style="margin-top:14px">Журнал</h2>
+  <div id="logBox"><table id="logTable">
+    <thead><tr><th>Шаг</th><th>Из</th><th>Читает</th><th>Пишет</th><th>Сдвиг</th><th>В</th><th>Лента</th></tr></thead>
+    <tbody id="logBody"></tbody>
+  </table></div>
+</section>
+</main>
+<script>
+'use strict';
+var BLANK = '_', MAXSTEPS = 1000000, VIEW = 28, LOGMAX = 400;
+var rules = {}, ruleOrder = [], tapeMap = new Map();
+var head = 0, state = 'q1', steps = 0;
+var running = false, halted = true, timer = null, activeKey = null, parsedOk = false;
+
+var EXAMPLES = [
+ {name: 'Бинарный инкремент (1011 → 1100)',
+  text: '1011\nq1,0 > 0,R,q1\nq1,1 > 1,R,q1\nq1,_ > _,L,q2\nq2,1 > 0,L,q2\nq2,0 > 1,N,q0\nq2,_ > 1,N,q0'},
+ {name: 'Унарный инкремент',
+  text: '111\nq1,1 > 1,R,q1\nq1,_ > 1,N,q0'},
+ {name: 'Унарное сложение (11+111)',
+  text: '11+111\nq1,1 > 1,R,q1\nq1,+ > _,R,q2\nq2,1 > 1,R,q2\nq2,_ > _,L,q3\nq3,1 > 1,N,q0'},
+ {name: 'Копирование через # (11# → 11#11)',
+  text: '11#\nq1,1 > x,R,q2\nq1,x > x,R,q1\nq1,# > #,R,q5\nq2,1 > 1,R,q2\nq2,x > x,R,q2\nq2,# > #,R,q3\nq3,1 > 1,R,q3\nq3,_ > 1,L,q4\nq4,1 > 1,L,q4\nq4,x > x,L,q4\nq4,# > #,L,q4\nq4,_ > _,R,q1\nq5,x > 1,R,q5\nq5,1 > 1,R,q5\nq5,_ > _,N,q0'}
+];
+
+function esc(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+function normSym(s) { return s === BLANK ? BLANK : s.charAt(0); }
+
+function parseProgram(text) {
+  var tapeLine = null, rules = {}, order = [], errors = [];
+  var lines = text.split('\n');
+  for (var li = 0; li < lines.length; li++) {
+    var line = lines[li].trim();
+    if (!line || line.charAt(0) === '#' || line.charAt(0) === ';' || line.slice(0,2) === '//') continue;
+    if (tapeLine === null && line.indexOf('>') === -1) { tapeLine = line.replace(/\s+/g, ''); continue; }
+    var hi = line.indexOf('>');
+    if (hi === -1) { errors.push('строка ' + (li+1) + ': нет символа ">"'); continue; }
+    var lhs = line.slice(0, hi).trim().split(/[,\s]+/).filter(function(x){return x.length;});
+    var rhs = line.slice(hi+1).trim().split(/[,\s]+/).filter(function(x){return x.length;});
+    if (lhs.length !== 2) { errors.push('строка ' + (li+1) + ': слева должно быть "состояние,символ"'); continue; }
+    if (rhs.length !== 3) { errors.push('строка ' + (li+1) + ': справа должно быть "запись,сдвиг,состояние"'); continue; }
+    var st = lhs[0], sym = normSym(lhs[1]);
+    var wr = normSym(rhs[0]), mv = rhs[1].toUpperCase(), nx = rhs[2];
+    if (sym.length !== 1) { errors.push('строка ' + (li+1) + ': символ должен быть одиночным'); continue; }
+    if (wr.length !== 1) { errors.push('строка ' + (li+1) + ': записываемый символ должен быть одиночным'); continue; }
+    if ('LRN'.indexOf(mv) === -1) { errors.push('строка ' + (li+1) + ': сдвиг должен быть L, R или N'); continue; }
+    if (st === 'q0') { errors.push('строка ' + (li+1) + ': q0 — конечное состояние, переходов из него быть не должно'); continue; }
+    var key = st + '|' + sym;
+    if (rules[key]) errors.push('строка ' + (li+1) + ': повтор правила (' + st + ', ' + sym + ') — перезаписано');
+    rules[key] = {write: wr, move: mv, next: nx};
+    order.push({state: st, sym: sym, write: wr, move: mv, next: nx});
+  }
+  if (tapeLine === null) errors.push('не найдена строка ленты (первая строка без ">")');
+  return {rules: rules, order: order, tape: tapeLine || '', errors: errors};
+}
+
+function initMachine() {
+  var msgEl = document.getElementById('msg');
+  var parsed = parseProgram(document.getElementById('prog').value);
+  if (parsed.errors.length) {
+    msgEl.className = 'msg err';
+    msgEl.textContent = 'Ошибки разбора: ' + parsed.errors.join('; ');
+    parsedOk = false;
+    renderRules([], null);
+    return false;
+  }
+  msgEl.className = 'msg ok';
+  msgEl.textContent = 'Программа собрана: правил ' + parsed.order.length + ', длина ленты ' + parsed.tape.length + '.';
+  rules = parsed.rules; ruleOrder = parsed.order; parsedOk = true;
+  tapeMap = new Map();
+  for (var i = 0; i < parsed.tape.length; i++) tapeMap.set(i, parsed.tape.charAt(i));
+  head = 0; state = 'q1'; steps = 0; halted = false; activeKey = null;
+  stopRun();
+  document.getElementById('logBody').innerHTML = '';
+  document.getElementById('msg2').textContent = '';
+  updateStatus(); renderTape(); renderRules(ruleOrder, null);
+  return true;
+}
+
+function step() {
+  if (!parsedOk || halted) return false;
+  var sym = tapeMap.has(head) ? tapeMap.get(head) : BLANK;
+  var rule = rules[state + '|' + sym];
+  var wildcard = false;
+  if (!rule && sym !== BLANK && rules[state + '|*']) {
+    rule = rules[state + '|*']; wildcard = true;
+  }
+  if (!rule) {
+    halt('Останов с ошибкой: нет перехода из состояния "' + state + '" по символу "' + sym + '"', true);
+    return false;
+  }
+  steps++;
+  tapeMap.set(head, rule.write);
+  var oldHead = head, oldState = state;
+  head += rule.move === 'R' ? 1 : (rule.move === 'L' ? -1 : 0);
+  state = rule.next;
+  addLog(steps, oldState, sym, rule.write, rule.move, state, snippet(oldHead));
+  activeKey = oldState + '|' + (wildcard ? '*' : sym);
+  renderRules(ruleOrder, activeKey);
+  updateStatus(); renderTape();
+  if (state === 'q0') {
+    halt('Останов: достигнуто конечное состояние q0. Итог на ленте: ' + plainTape(), false);
+    return false;
+  }
+  if (steps >= MAXSTEPS) {
+    halt('Достигнут лимит шагов (' + MAXSTEPS + ') — похоже, машина зациклилась', true);
+    return false;
+  }
+  return true;
+}
+
+function plainTape() {
+  if (!tapeMap.size) return BLANK;
+  var keys = Array.from(tapeMap.keys());
+  var lo = Math.min.apply(null, keys), hi = Math.max.apply(null, keys);
+  var s = '';
+  for (var i = lo; i <= hi; i++) s += (tapeMap.get(i) || BLANK);
+  return s.replace(/\x5F+$/, '') || BLANK;
+}
+
+function snippet(h) {
+  var s = '';
+  for (var i = h - 12; i <= h + 12; i++) {
+    var c = tapeMap.get(i) || BLANK;
+    s += (i === h ? '[' + c + ']' : c);
+  }
+  return s;
+}
+
+function halt(msg, isErr) {
+  halted = true; stopRun();
+  var el = document.getElementById('msg2');
+  el.className = 'msg ' + (isErr ? 'err' : 'ok');
+  el.textContent = msg;
+}
+
+function updateStatus() {
+  document.getElementById('stState').textContent = state;
+  document.getElementById('stSteps').textContent = steps;
+  document.getElementById('stHead').textContent = head;
+}
+
+function renderTape() {
+  var html = '', idxHtml = '';
+  for (var i = head - VIEW; i <= head + VIEW; i++) {
+    var s = tapeMap.has(i) ? tapeMap.get(i) : BLANK;
+    var cls = 'cell' + (s === BLANK ? ' blank' : '') + (i === head ? ' head' : '');
+    html += '<span class="' + cls + '">' + (s === BLANK ? '·' : esc(s)) + '</span>';
+    idxHtml += '<span>' + ((i === 0 || i % 5 === 0) ? i : '') + '</span>';
+  }
+  document.getElementById('tapeRow').innerHTML = html;
+  document.getElementById('idxRow').innerHTML = idxHtml;
+}
+
+function renderRules(order, active) {
+  var rows = '<tr><th>Состояние</th><th>Символ</th><th>Пишет</th><th>Сдвиг</th><th>В</th></tr>';
+  for (var i = 0; i < order.length; i++) {
+    var r = order[i];
+    var key = r.state + '|' + r.sym;
+    rows += '<tr' + (key === active ? ' class="active"' : '') + '><td>' + esc(r.state) +
+            '</td><td>' + esc(r.sym) + '</td><td>' + esc(r.write) + '</td><td>' + esc(r.move) +
+            '</td><td>' + esc(r.next) + '</td></tr>';
+  }
+  document.getElementById('rulesTable').innerHTML = rows;
+}
+
+function addLog(n, st, sym, wr, mv, nx, sn) {
+  var tb = document.getElementById('logBody');
+  var tr = document.createElement('tr');
+  tr.innerHTML = '<td>' + n + '</td><td>' + esc(st) + '</td><td>' + esc(sym) + '</td><td>' +
+                 esc(wr) + '</td><td>' + esc(mv) + '</td><td>' + esc(nx) + '</td><td>' + esc(sn) + '</td>';
+  tb.appendChild(tr);
+  while (tb.children.length > LOGMAX) tb.removeChild(tb.firstChild);
+  var box = document.getElementById('logBox');
+  box.scrollTop = box.scrollHeight;
+}
+
+function delayFromSlider() {
+  var v = +document.getElementById('speed').value;
+  return Math.round(600 * Math.pow(0.92, v));
+}
+
+function loop() {
+  if (!running) return;
+  if (!step()) { running = false; updateRunBtn(); return; }
+  timer = setTimeout(loop, delayFromSlider());
+}
+
+function startRun() {
+  if (!parsedOk || halted) return;
+  running = true; updateRunBtn();
+  loop();
+}
+
+function stopRun() {
+  running = false;
+  if (timer) { clearTimeout(timer); timer = null; }
+  updateRunBtn();
+}
+
+function updateRunBtn() {
+  document.getElementById('runBtn').textContent = running ? 'Пауза' : 'Запуск';
+}
+
+document.getElementById('exampleSel').addEventListener('change', function() {
+  var ex = EXAMPLES[+this.value];
+  if (!ex) return;
+  document.getElementById('prog').value = ex.text;
+  initMachine();
+});
+
+document.getElementById('buildBtn').addEventListener('click', initMachine);
+document.getElementById('resetBtn').addEventListener('click', function() {
+  if (initMachine()) {
+    document.getElementById('msg2').textContent = '';
+  }
+});
+document.getElementById('stepBtn').addEventListener('click', function() {
+  if (!parsedOk) { if (!initMachine()) return; }
+  if (halted) return;
+  stopRun(); step();
+});
+document.getElementById('runBtn').addEventListener('click', function() {
+  if (running) { stopRun(); return; }
+  startRun();
+});
+
+(function init() {
+  var sel = document.getElementById('exampleSel');
+  for (var i = 0; i < EXAMPLES.length; i++) {
+    var opt = document.createElement('option');
+    opt.value = i; opt.textContent = EXAMPLES[i].name;
+    sel.appendChild(opt);
+  }
+  document.getElementById('prog').value = EXAMPLES[0].text;
+  initMachine();
+})();
+</script>
+</body>
+</html>
