@@ -128,7 +128,10 @@ def run_steps(program, entry, tape, head, max_steps=100000):
             return tape, head, state
         nxt, write, move = rule
         if write is not None:
-            tape[head] = write
+            if write == BLANK:
+                tape.pop(head, None)          # стёртая клетка покидает словарь
+            else:
+                tape[head] = write
         head += move
         state = nxt
     raise RuntimeError('step limit exceeded')
@@ -295,6 +298,60 @@ def write_unary_const(entry, n, exit_state=None):
     return write_cells(entry, [ONE] * n, exit_state)
 
 
+# ─────────────────────────────────────────────────────────────
+# Слой 3, часть 3. Затирание диапазона
+# ─────────────────────────────────────────────────────────────
+
+def erase_range(entry, stops=(MARK, BLANK), erase_first=True, exit_state=None):
+    """
+    Затирание диапазона вправо.
+
+    Вход:  головка на первой клетке диапазона.
+    Действие: клетки правее (включая стартовую при erase_first=True)
+        заполняются BLANK — содержимое, разделители и крошки без
+        разбора; скан останавливается на первом символе из stops,
+        его не трогает и приземляется на нём (move 0, новых правил
+        у exit_state нет — компоновка фаз как у навигации).
+
+    stops — символы-границы. По умолчанию (MARK, BLANK): затир
+        умирающего кадра останавливается на '$' вызывающего или на
+        пустоте за стеком — вызывающий кадр не тронут, а «скан влево
+        до '$'» в RetPhase после этого приземляется на него без
+        отдельного подъёма по стеку.
+
+    erase_first=True затирает и стартовую клетку: RetEraseFrame
+        уничтожает и '$' умирающего кадра. erase_first=False
+        сохраняет стартовую клетку — так стирают содержимое одного
+        поля, начиная с первой единицы и останавливаясь на '#'.
+
+    Старт на BLANK при BLANK в stops — тождественный переход:
+        затирать нечего, граница уже под головкой.
+    """
+    if exit_state is None:
+        exit_state = new_state('erx')
+    program = {}
+    if erase_first:
+        walk = new_state('er')
+        for sym in ALL_SYMS:
+            if sym == BLANK and BLANK in stops:
+                program[(entry, sym)] = (exit_state, None, 0)
+            else:
+                # стартовая клетка затирается, даже если она в stops
+                w = None if sym == BLANK else BLANK
+                program[(entry, sym)] = (walk, w, +1)
+        st = walk
+    else:
+        st = entry
+    for sym in ALL_SYMS:
+        if sym in stops:
+            program[(st, sym)] = (exit_state, None, 0)
+        else:
+            w = None if sym == BLANK else BLANK
+            program[(st, sym)] = (st, w, +1)
+    return program, exit_state
+
+
+
 def copy_block_with_crumb(entry, src_pos, dst_pos, exit_state=None):
     """
     Копирование блока единиц из источника в приёмник с помощью крошки.
@@ -325,30 +382,6 @@ def copy_block_with_crumb(entry, src_pos, dst_pos, exit_state=None):
     # Заглушка — нужно развернуть в полную реализацию
     return program, exit_state
 
-
-def erase_range(entry, start_pos, end_pos, exit_state=None):
-    """
-    Стереть диапазон клеток [start_pos, end_pos] включительно.
-    
-    Вход: головка на start_pos.
-    Действие: записать BLANK над содержимым, разделители не трогать.
-    Выход: головка на end_pos + 1, exit_state.
-    
-    Особенности:
-    * Позиционные клетки (SEP, MARK) пропускаются
-    * Содержимое (ONE, CRUMB, BLANK) заменяется на BLANK
-    * Закрывающий SEP диапазона восстанавливается
-    """
-    if exit_state is None:
-        exit_state = new_state('erase')
-    
-    # TODO: реализовать переходы
-    # 1. Стереть содержимое от start_pos до end_pos
-    # 2. Восстановить разделитель после end_pos
-    
-    program = {}
-    # Заглушка — нужно развернуть в полную реализацию
-    return program, exit_state
 
 
 
@@ -623,6 +656,66 @@ def test_layer3_scan_write():
 
     print('layer 3 part 2 (scan + write): ok')
 
+# ─────────────────────────────────────────────────────────────
+# Тесты части 3
+# ─────────────────────────────────────────────────────────────
+
+def test_layer3_erase():
+    cells = make_frame([1, 1, 1]) + make_frame([2, 0, 1]) + make_frame([0, 0, 0])
+    full = tape_from_cells(cells)          # клетки 0..17; за стеком — 18
+
+    # затир текущего кадра вместе с его '$': дом стёрт, кадр f цел
+    p, ex = erase_range('q0')              # stops=(MARK, BLANK)
+    tp, h, s = run_steps(p, 'q0', full, 0)
+    assert (h, s) == (7, ex), (h, s, ex)
+    exp = {i: c for i, c in enumerate(cells) if i >= 7}
+    assert tp == exp, sorted(tp)
+
+    # затир среднего кадра f: дом и g целы
+    tp, h, s = run_steps(p, 'q0', full, 7)
+    assert (h, s) == (14, ex), (h, s, ex)
+    exp = {i: c for i, c in enumerate(cells) if not (7 <= i <= 13)}
+    assert tp == exp, sorted(tp)
+
+    # затир верхнего кадра g: стоп на пустоте за стеком (клетка 18)
+    tp, h, s = run_steps(p, 'q0', full, 14)
+    assert (h, s) == (18, ex), (h, s, ex)
+    exp = {i: c for i, c in enumerate(cells) if i < 14}
+    assert tp == exp, sorted(tp)
+
+    # stops=(BLANK,): весь стек под ноль, включая все '$'
+    p_all, ex_all = erase_range('q0', stops=(BLANK,))
+    tp, h, s = run_steps(p_all, 'q0', full, 0)
+    assert (h, s) == (18, ex_all), (h, s, ex_all)
+    assert tp == {}, tp
+
+    # содержимое одного поля: erase_first=False, стоп на '#'
+    p_f, ex_f = erase_range('q0', stops=(SEP,), erase_first=False)
+    tp, h, s = run_steps(p_f, 'q0', full, 1)
+    assert (h, s) == (2, ex_f), (h, s, ex_f)
+    exp = dict(full); del exp[1]
+    assert tp == exp, sorted(tp)
+
+    # крошка стирается как содержимое
+    tp, h, s = run_steps(p_f, 'q0', {1: ONE, 2: CRUMB, 3: SEP}, 1)
+    assert (h, s) == (3, ex_f), (h, s, ex_f)
+    assert tp == {3: SEP}
+
+    # старт на стоп-символе без erase_first — тождественный переход
+    tp, h, s = run_steps(p_f, 'q0', full, 2)
+    assert (h, s) == (2, ex_f) and tp == full
+
+    # старт на пустоте при stops с BLANK — тождественный переход
+    tp, h, s = run_steps(p, 'q0', {}, 5)
+    assert (h, s) == (5, ex) and tp == {}
+
+    # цепочка: стёрли кадр f — скан от дома видит границу дома (SEP 6)
+    tp2, _, _ = run_steps(p, 'q0', full, 7)
+    prog_scan, ex_scan = scan_right_to_frame_end('s0')
+    _, h2, s2 = run_steps(prog_scan, 's0', tp2, 0)
+    assert (h2, s2) == (6, ex_scan), (h2, s2, ex_scan)
+
+    print('layer 3 part 3 (erase): ok')
 
 
 if __name__ == '__main__':
@@ -632,4 +725,5 @@ if __name__ == '__main__':
     test_layer2()
     test_layer3_nav()
     test_layer3_scan_write()
+    test_layer3_erase()
     print('sound_stack: all tests passed')
