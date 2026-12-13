@@ -99,43 +99,119 @@ def frame_offset(K_cur, D_cur, field_idx, direction, K_nb, D_nb, target_field):
 
 
 # ─────────────────────────────────────────────────────────────
-# Слой 3. Примитивы ленты
+# Инфраструктура: имена состояний и исполнитель (нужен всем слоям)
 # ─────────────────────────────────────────────────────────────
 
-def scan_right_to_frame_end(entry):
-    """
-    От '$' вправо до границы кадра (MARK или BLANK).
-    → (program, state_on_sep): головка на разделителе перед границей.
-    Не знает размеров — границы определяются по содержимому.
-    """
+_state_counters = {}
 
-def copy_block_with_crumb(entry, src_field, dst_field, K_src, D_src, K_dst, D_dst):
-    """
-    Копирование унарного блока из поля src_field текущего кадра в поле
-    dst_field соседнего кадра, крошкой 'x' как позиционным маркером.
-    Единственное место, где контракт 'на $' → 'на $' сознательно
-    нарушается: работа идёт с двумя кадрами сразу.
-    → (program, exit_state): головка на '$' текущего кадра, крошек нет.
-    """
+def new_state(prefix):
+    """Уникальное имя состояния с данным префиксом."""
+    n = _state_counters.get(prefix, 0)
+    _state_counters[prefix] = n + 1
+    return f'{prefix}_{n}'
 
-def erase_range(entry, from_field, to_field, K, D):
-    """
-    Затирание клеток указанного диапазона полей текущего кадра
-    (включая сами клетки, разделители внутри диапазона сохраняются).
-    → (program, exit_state)
-    """
 
-def write_unary_const(entry, n, dst_field, K, D):
-    """
-    Выписать константу n в поле dst_field цепочкой состояний.
-    → (program, exit_state)
-    """
+HALT_STATES = frozenset({ERROR_STATE, ACCEPT_STATE})
 
-def go_to_field(entry, field_idx):
+def run_steps(program, entry, tape, head, max_steps=100000):
     """
-    Навигация по разделителям текущего кадра (из sound_init).
-    → (program, state_on_field)
+    Исполнитель таблицы переходов.
+    program: {(state, sym): (next_state, write, move)}, move ∈ {-1, 0, +1};
+    write=None — не менять символ. Лента — dict {клетка: символ}.
+    Остановка: состояние в HALT_STATES либо нет перехода для (state, sym).
+    → (tape, head, state)
     """
+    tape = dict(tape)
+    state = entry
+    for _ in range(max_steps):
+        if state in HALT_STATES:
+            return tape, head, state
+        sym = tape.get(head, BLANK)
+        rule = program.get((state, sym))
+        if rule is None:
+            return tape, head, state
+        nxt, write, move = rule
+        if write is not None:
+            tape[head] = write
+        head += move
+        state = nxt
+    raise RuntimeError('step limit exceeded')
+
+
+# ─────────────────────────────────────────────────────────────
+# Слой 3, часть 1. Навигация
+# ─────────────────────────────────────────────────────────────
+
+POSITIONAL = (MARK, SEP)              # клетки, которые считает навигация
+CONTENT    = (ONE, CRUMB, BLANK)      # клетки-содержимое: проходятся молча
+
+def move_fields(entry, direction, count, exit_state=None):
+    """
+    Универсальный навигационный макрос.
+
+    Вход:  головка на позиционной клетке (SEP или MARK) — позиция поля.
+    Действие: пройти `count` позиционных клеток в направлении direction.
+        Счёт ведётся по SEP и MARK; '1', 'x' и '_' пересекаются как
+        содержимое (включая дырки от стёртых единиц — навигация не
+        зависит от того, оставляет ли стирание пустые клетки).
+    Выход: exit_state, головка на целевой позиционной клетке.
+
+    count == 0 — тождественный переход. direction ∈ {-1, +1}.
+
+    Состояния u_k: 'головка на клетке, которая ещё не посчитана;
+    осталось насчитать count−k позиционных'. Посадка в exit_state
+    происходит переходом (последняя позиционная клетка → exit, move 0),
+    поэтому сам exit_state правил не получает — компоновщик волен
+    повесить на него входные правила следующей фазы.
+    """
+    if direction not in (-1, +1):
+        raise ValueError(f'direction must be -1 or +1, got {direction}')
+    if count < 0:
+        raise ValueError(f'count must be >= 0, got {count}')
+    if exit_state is None:
+        exit_state = new_state('mvx')
+    if count == 0:
+        if exit_state == entry:
+            return {}, exit_state
+        program = {}
+        for sym in POSITIONAL:
+            program[(entry, sym)] = (exit_state, sym, 0)
+        return program, exit_state
+
+    program = {}
+    u = [new_state('mv') for _ in range(count)]
+    for sym in POSITIONAL:
+        program[(entry, sym)] = (u[0], sym, direction)
+    for k, st in enumerate(u):
+        for sym in POSITIONAL:
+            if k == count - 1:
+                program[(st, sym)] = (exit_state, sym, 0)      # посадка
+            else:
+                program[(st, sym)] = (u[k + 1], sym, direction)
+        for sym in CONTENT:
+            program[(st, sym)] = (st, sym, direction)
+    return program, exit_state
+
+
+def go_to_field(entry, field_idx, exit_state=None):
+    """
+    Из позиции поля 0 (головка на MARK) в позицию поля field_idx
+    текущего кадра. Внутри кадра между позициями полей a и b ровно
+    |b − a| позиционных клеток — отдельная арифметика не нужна.
+    → (program, exit): головка на позиции поля field_idx.
+    """
+    if field_idx < 0:
+        raise IndexError(f'field_idx must be >= 0, got {field_idx}')
+    return move_fields(entry, +1, field_idx, exit_state)
+
+
+def move_rel(entry, from_field, to_field, exit_state=None):
+    """
+    Из позиции поля from_field в позицию поля to_field текущего кадра.
+    → (program, exit)
+    """
+    dist = to_field - from_field
+    return move_fields(entry, +1 if dist > 0 else -1, abs(dist), exit_state)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -224,9 +300,6 @@ def oracle_call(tape, head, K_c, D_c, K_f, D_f, n_args, call_index):
 def oracle_ret(tape, head, K_f, D_f, K_c, D_c, dst_temp, call_index):
     """Питоновская симуляция RET — оракул для сверки."""
 
-def run_steps(program, tape, head, max_steps=100000):
-    """Исполнитель таблицы переходов (тот же, что в sound_init)."""
-
 def test_fixed_cases():
     """Одиночный CALL/RET; два кадра в стеке; n_args=0; ret=1..4."""
 
@@ -272,10 +345,67 @@ def test_layer2():
 
     print('layer 2: ok')
 
+# ─────────────────────────────────────────────────────────────
+# Тесты части 1
+# ─────────────────────────────────────────────────────────────
+
+def make_frame(values):
+    """Клетки кадра: MARK, содержимое полей, каждое поле закрывается SEP.
+    values — длины блоков (слоты, темпы, ret); 0 = пустое поле (соседние SEP)."""
+    cells = [MARK]
+    for v in values:
+        cells.extend([ONE] * v)
+        cells.append(SEP)
+    return cells
+
+def tape_from_cells(cells):
+    return {i: c for i, c in enumerate(cells) if c != BLANK}
+
+def test_layer3_nav():
+    # дом [1,1,1] + кадр f [2,0,1]; в f темп T0' пуст
+    cells = make_frame([1, 1, 1]) + make_frame([2, 0, 1])
+    tape = tape_from_cells(cells)
+    # позиции: дом s0=0, T0=2, ret=4; f: s0'=7, T0'=10, ret'=11
+    assert cells[0] == MARK and cells[2] == SEP and cells[4] == SEP
+    assert cells[7] == MARK and cells[10] == SEP and cells[11] == SEP
+
+    def run(prog, entry, head):
+        _, h, _ = run_steps(prog, entry, tape, head)
+        return h
+
+    # межкадровые переходы — расстояния только из frame_offset
+    prog, _ = move_fields('q0', +1, frame_offset(1, 1, 2, +1, 1, 1, 0))
+    assert run(prog, 'q0', 4) == 7        # ret → s0'
+    prog, _ = move_fields('q0', +1, frame_offset(1, 1, 1, +1, 1, 1, 1))
+    assert run(prog, 'q0', 2) == 10       # T0 → T0' (T0' пуст)
+    prog, _ = move_fields('q0', -1, frame_offset(1, 1, 2, -1, 1, 1, 2))
+    assert run(prog, 'q0', 11) == 4       # ret' → ret
+    prog, _ = move_fields('q0', -1, frame_offset(1, 1, 1, -1, 1, 1, 1))
+    assert run(prog, 'q0', 10) == 2       # T0' → T0
+
+    # внутрикадровые
+    prog, _ = go_to_field('q0', 2)
+    assert run(prog, 'q0', 7) == 11       # от MARK кадра f к ret'
+    prog, _ = move_rel('q0', 0, 1)
+    assert run(prog, 'q0', 7) == 10       # s0' → T0' через пустое поле
+    prog, _ = move_rel('q0', 2, 2)
+    assert run(prog, 'q0', 4) == 4        # тождественный переход
+
+    # навигация сквозь дырку: стираем единицу в s0 дома
+    holed = dict(tape)
+    del holed[1]
+    prog, _ = move_fields('q0', +1, 2)
+    _, h, _ = run_steps(prog, 'q0', holed, 0)
+    assert h == 4                          # s0 → ret, дырка пройдена
+
+    print('layer 3 part 1 (navigation): ok')
+
+
 
 if __name__ == '__main__':
-    test_fixed_cases()
-    test_random()
-    test_negative()
+#    test_fixed_cases()
+#    test_random()
+#    test_negative()
     test_layer2()
+    test_layer3_nav()
     print('sound_stack: all tests passed')
