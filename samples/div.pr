@@ -1,0 +1,20 @@
+-- Целочисленное деление на PR v0.1
+
+add(0, b) = b.
+add(a, b) = add(a - 1, b + 1).
+
+mul(0, b) = 0.
+mul(a, b) = add(b, mul(a - 1, b)).
+
+-- частное: q = число полных вычитаний b из a;
+-- c - "кассета", копия b, тикающая вниз с каждым вычитанием единицы
+quot(a, b) = loop(a, b, b, 0).
+
+loop(a, b, 0, q) = loop(a, b, b, q + 1).
+loop(0, b, c, q) = q.
+loop(a, b, c, q) = loop(a - 1, b, c - 1, q).
+
+-- остаток: a - b * quot(a, b)
+rem(a, b) = a - mul(b, quot(a, b)).
+
+main = quot(17, 5).        -- 3;  rem(17,5) = 2
