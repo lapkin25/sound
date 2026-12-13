@@ -67,28 +67,23 @@ def ret_field(K, D):
 
 def frame_offset(K_cur, D_cur, field_idx, direction, K_nb, D_nb, target_field):
     """
-    Расстояние в полях (число разделителей, которые надо пересечь)
-    от поля field_idx текущего кадра до поля target_field соседнего кадра.
+    Расстояние между позициями полей соседних кадров — число
+    позиционных клеток ('#' и '$'), которые ступает навигационный
+    макрос от текущей позиции (не считая её) до целевой (включая её).
 
-    direction: +1 — сосед правее (вызываемый),
-               -1 — сосед левее (вызывающий).
+    dist = (F_левого − i_левого) + (j_правого + 1)
 
-    Арифметика (выведена и проверена тестом симметрии ниже):
-      вправо: (F_cur - field_idx) + target_field
-      влево :  field_idx + target_field
-    где F_cur — число полей текущего кадра.
+    direction == +1: сосед правее; левый кадр — текущий,
+                     i_левого = field_idx, j_правого = target_field.
+    direction == -1: сосед левее; левый кадр — сосед,
+                     i_левого = target_field, j_правого = field_idx.
 
-    Единицы измерения — поля, не клетки ленты: длины блоков внутри
-    полей переменные, поэтому машина это число не использует напрямую.
-    Значение — константа компиляции: по ней строится цепочка
-    переходов 'пересечь разделитель' в генераторах слоя 3 и фазах
-    CALL/RET. Именно здесь 'шаг к вызывающему = K_c + D_c + 1 полей'
-    превращается в конкретное число.
+    Инвариант симметрии: путь вправо (i→j) и обратно влево (j→i)
+    стоит одинаково — это одна полоса ленты.
 
-    Соглашение о позиции 'на поле i': головка стоит на разделителе
-    непосредственно слева от содержимого поля i; для поля 0 это
-    сам маркер '$'. Дальность до MARK соседа и до любого его
-    разделителя считается одинаково.
+    Соглашение о позиции «на поле i»: головка стоит на клетке '#'
+    слева от содержимого поля i; для поля 0 — на маркере '$'.
+    Навигационный макрос считает И '#', И '$' позиционными клетками.
     """
     F_cur = frame_field_count(K_cur, D_cur)
     if not 0 <= field_idx < F_cur:
@@ -97,9 +92,9 @@ def frame_offset(K_cur, D_cur, field_idx, direction, K_nb, D_nb, target_field):
     if not 0 <= target_field < F_nb:
         raise IndexError(f'target_field {target_field} out of range [0, {F_nb})')
     if direction == +1:
-        return (F_cur - field_idx) + target_field
+        return (F_cur - field_idx) + (target_field + 1)
     if direction == -1:
-        return field_idx + target_field
+        return (F_nb - target_field) + (field_idx + 1)
     raise ValueError(f'direction must be +1 or -1, got {direction}')
 
 
@@ -259,11 +254,11 @@ def test_layer2():
                     assert frame_offset(K1, D1, a, +1, K2, D2, b) == \
                            frame_offset(K2, D2, b, -1, K1, D1, a)
 
-    # — контрольный пример из текста: main(K=1,D=1) → f(K=1,D=1),
-    #   из ret дома в слот s0 кадра f — 2 поля (ret + MARK),
-    #   из T0 дома в T0 кадра f — 3 поля (ret, MARK, s0) —
+    # — контрольный пример: main(K=1,D=1) → f(K=1,D=1) —
+    #   из ret дома в s0 кадра f: (3−2) + (0+1) = 2
     assert frame_offset(1, 1, ret_field(1, 1), +1, 1, 1, slot_field(1, 1, 0)) == 2
-    assert frame_offset(1, 1, temp_field(1, 1, 0), +1, 1, 1, temp_field(1, 1, 0)) == 3
+    #   из T0 дома в T0 кадра f: (3−1) + (1+1) = 4
+    assert frame_offset(1, 1, temp_field(1, 1, 0), +1, 1, 1, temp_field(1, 1, 0)) == 4
 
     # — негативные —
     for bad in (lambda: frame_field_count(-1, 0),
