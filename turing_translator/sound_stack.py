@@ -352,34 +352,95 @@ def erase_range(entry, stops=(MARK, BLANK), erase_first=True, exit_state=None):
 
 
 
-def copy_block_with_crumb(entry, src_pos, dst_pos, exit_state=None):
+# ─────────────────────────────────────────────────────────────
+# Слой 3, часть 4. Копирование блока крошкой
+# ─────────────────────────────────────────────────────────────
+
+def copy_block_with_crumb(entry, exit_state=None):
     """
-    Копирование блока единиц из источника в приёмник с помощью крошки.
-    
-    Вход: головка на src_pos (начало копируемого блока).
-    Действие:
-    1. Пометить src_pos крошкой
-    2. Перейти в dst_pos и копировать единицы
-    3. Вернуться по крошке к src_pos
-    4. Стереть крошку
-    Выход: головка на src_pos, exit_state.
-    
-    Параметры:
-    * src_pos: позиция начала копируемого блока (головка здесь на входе)
-    * dst_pos: позиция начала приёмника (где начинается запись)
+    Копирование унарного блока-источника в конец стека.
+
+    Вход:  головка на позиционной клетке слева от содержимого
+        поля-источника (SEP, а для поля 0 — MARK).
+    Действие: цикл «приписать одну единицу в конец стека, вернуться
+        к крошке, продвинуть крошку на клетку вправо». Крошка 'x'
+        движется по блоку источника слева направо и каждый раз
+        восстанавливает единицу под собой: в каждый момент блок цел,
+        ровно одна его клетка помечена 'x' вместо '1'.
+    Выход: exit_state, головка на исходной позиционной клетке.
+        Лента отличается от входной только приписанными за стеком
+        единицами — ровно столько, сколько единиц в источнике.
+
+    Приёмник — конец стека (первая BLANK правее): единственная
+    безопасная точка вставки. Вставка единицы внутрь кадра сдвинула
+    бы его разделители и сломала статические смещения, поэтому
+    приёмник всегда «хвост» стека: последовательные вызовы макроса
+    наращивают его по единице, прежние копии не задеваются.
+
+    Пустой источник: копий ноль, лента не меняется.
+
+    Инварианты к запуску:
+      * на ленте ровно одна крошка — своя (компоновщик не запускает
+        копирование при живой чужой);
+      * в стеке нет дыр (стёртых единиц внутри полей) — скан конца
+        стека ведётся по символам, дыра читалась бы как конец стека;
+      * источник лежит в верхнем кадре (правее границы — только
+        наращиваемый хвост).
     """
     if exit_state is None:
         exit_state = new_state('cpy')
-    
-    # TODO: реализовать переходы
-    # 1. Пометить источник крошкой
-    # 2. Перейти в приёмник
-    # 3. Копирование единиц
-    # 4. Вернуться по крошке
-    # 5. Стереть крошку
-    
+    probe       = new_state('cp')
+    go_end      = new_state('ce')
+    go_back     = new_state('cb')
+    advance     = new_state('ca')
+    check_next  = new_state('cc')
+    return_home = new_state('cr')
+
     program = {}
-    # Заглушка — нужно развернуть в полную реализацию
+
+    # вход: с позиционной клетки шаг вправо на содержимое источника
+    for sym in (MARK, SEP):
+        program[(entry, sym)] = (probe, None, +1)
+    for sym in (ONE, CRUMB, BLANK):          # контракт нарушен
+        program[(entry, sym)] = (ERROR_STATE, sym, 0)
+
+    # probe: первая клетка содержимого источника
+    program[(probe, ONE)] = (go_end, CRUMB, +1)   # пометить и в путь
+    for sym in (SEP, BLANK):                      # пустой источник
+        program[(probe, sym)] = (exit_state, None, -1)
+    for sym in (MARK, CRUMB):
+        program[(probe, sym)] = (ERROR_STATE, sym, 0)
+
+    # go_end: вправо до конца стека (первая BLANK)
+    for sym in (ONE, SEP, MARK, CRUMB):
+        program[(go_end, sym)] = (go_end, None, +1)
+    program[(go_end, BLANK)] = (go_back, ONE, -1) # приписать единицу
+
+    # go_back: влево до своей крошки
+    for sym in (ONE, SEP, MARK):
+        program[(go_back, sym)] = (go_back, None, -1)
+    program[(go_back, CRUMB)] = (advance, None, 0)
+    program[(go_back, BLANK)] = (ERROR_STATE, BLANK, 0)
+
+    # advance: восстановить единицу под крошкой, шаг вправо
+    program[(advance, CRUMB)] = (check_next, ONE, +1)
+    for sym in ALL_SYMS:
+        if sym != CRUMB:
+            program[(advance, sym)] = (ERROR_STATE, sym, 0)
+
+    # check_next: клетка правее восстановленной единицы
+    program[(check_next, ONE)] = (go_end, CRUMB, 0)      # цикл продолжается
+    program[(check_next, SEP)] = (return_home, None, -1) # блок кончился
+    for sym in (MARK, CRUMB, BLANK):
+        program[(check_next, sym)] = (ERROR_STATE, sym, 0)
+
+    # return_home: влево по единицам блока к позиционной клетке
+    program[(return_home, ONE)] = (return_home, None, -1)
+    for sym in (SEP, MARK):
+        program[(return_home, sym)] = (exit_state, None, 0)
+    for sym in (CRUMB, BLANK):
+        program[(return_home, sym)] = (ERROR_STATE, sym, 0)
+
     return program, exit_state
 
 
@@ -718,6 +779,61 @@ def test_layer3_erase():
     print('layer 3 part 3 (erase): ok')
 
 
+def test_layer3_copy():
+    # стек: дом [1,1,1] + кадр f [2,0,1]; конец стека — клетка 14
+    cells = make_frame([1, 1, 1]) + make_frame([2, 0, 1])
+    tape = tape_from_cells(cells)
+
+    p, ex = copy_block_with_crumb('q0')
+
+    # копия s0 дома (1 единица): одна единица за стеком, источник цел
+    tp, h, s = run_steps(p, 'q0', tape, 0)
+    assert (h, s) == (0, ex), (h, s, ex)
+    exp = dict(tape); exp[14] = ONE
+    assert tp == exp, sorted(tp)
+
+    # копия пустого темпа T0' кадра f (позиция 10): лента без изменений
+    tp, h, s = run_steps(p, 'q0', tape, 10)
+    assert (h, s) == (10, ex), (h, s, ex)
+    assert tp == tape
+
+    # копия s0' кадра f (2 единицы): две единицы за стеком
+    tp, h, s = run_steps(p, 'q0', tape, 7)
+    assert (h, s) == (7, ex), (h, s, ex)
+    exp = dict(tape); exp[14] = ONE; exp[15] = ONE
+    assert tp == exp, sorted(tp)
+
+    # последовательные копии: приёмник уезжает вправо
+    t1, _, _ = run_steps(p, 'q0', tape, 0)      # s0 дома → клетка 14
+    t2, h2, s2 = run_steps(p, 'q0', t1, 2)      # T0 дома → клетка 15
+    assert (h2, s2) == (2, ex), (h2, s2, ex)
+    exp = dict(tape); exp[14] = ONE; exp[15] = ONE
+    assert t2 == exp, sorted(t2)
+
+    # пустое первое поле (позиция — MARK): без изменений
+    cells_e = make_frame([0, 2, 0])
+    tp, h, s = run_steps(p, 'q0', tape_from_cells(cells_e), 0)
+    assert (h, s) == (0, ex) and tp == tape_from_cells(cells_e)
+
+    # длинный блок: 5 единиц за стеком
+    cells_big = make_frame([5, 0, 0])
+    tp, h, s = run_steps(p, 'q0', tape_from_cells(cells_big), 0)
+    assert (h, s) == (0, ex), (h, s, ex)
+    exp = tape_from_cells(cells_big)
+    for i in range(9, 14):
+        exp[i] = ONE
+    assert tp == exp, sorted(tp)
+
+    # негативный: вход не с позиционной клетки → q_error
+    _, h, s = run_steps(p, 'q0', tape, 1)
+    assert s == ERROR_STATE, s
+
+    # после всех копий на ленте нет крошек
+    assert not any(c == CRUMB for c in t2.values())
+
+    print('layer 3 part 4 (copy): ok')
+
+
 if __name__ == '__main__':
 #    test_fixed_cases()
 #    test_random()
@@ -726,4 +842,5 @@ if __name__ == '__main__':
     test_layer3_nav()
     test_layer3_scan_write()
     test_layer3_erase()
+    test_layer3_copy()
     print('sound_stack: all tests passed')
