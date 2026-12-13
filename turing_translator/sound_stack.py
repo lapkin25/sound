@@ -27,24 +27,80 @@ ACCEPT_STATE = 'q_accept'
 # Слой 2. Геометрия кадра (чистые функции)
 # ─────────────────────────────────────────────────────────────
 
+# ─────────────────────────────────────────────────────────────
+# Слой 2. Геометрия кадра (чистые функции)
+# ─────────────────────────────────────────────────────────────
+
+def _check(K, D):
+    """Кадр обязан иметь хотя бы поле ret: K, D >= 0, но K+D+1 >= 1."""
+    if K < 0 or D < 0:
+        raise ValueError(f'negative K or D: K={K}, D={D}')
+
+
 def frame_field_count(K, D):
     """Число полей кадра: K слотов + D темпов + ret."""
+    _check(K, D)
+    return K + D + 1
+
 
 def slot_field(K, D, i):
     """Индекс поля слота s_i внутри кадра (0-based от маркера)."""
+    _check(K, D)
+    if not 0 <= i < K:
+        raise IndexError(f'slot {i} out of range [0, {K})')
+    return i
+
 
 def temp_field(K, D, j):
     """Индекс поля темпа T_j внутри кадра."""
+    _check(K, D)
+    if not 0 <= j < D:
+        raise IndexError(f'temp {j} out of range [0, {D})')
+    return K + j
+
 
 def ret_field(K, D):
     """Индекс поля ret внутри кадра — всегда последний."""
+    _check(K, D)
+    return K + D
 
-def frame_offset(K_c, D_c, field_idx, direction, K_f, D_f):
+
+def frame_offset(K_cur, D_cur, field_idx, direction, K_nb, D_nb, target_field):
     """
-    Расстояние в полях от поля field_idx текущего кадра до поля
-    соседнего кадра. direction: +1 — к вызываемому (правее),
-    -1 — к вызывающему (левее). Константа компиляции.
+    Расстояние в полях (число разделителей, которые надо пересечь)
+    от поля field_idx текущего кадра до поля target_field соседнего кадра.
+
+    direction: +1 — сосед правее (вызываемый),
+               -1 — сосед левее (вызывающий).
+
+    Арифметика (выведена и проверена тестом симметрии ниже):
+      вправо: (F_cur - field_idx) + target_field
+      влево :  field_idx + target_field
+    где F_cur — число полей текущего кадра.
+
+    Единицы измерения — поля, не клетки ленты: длины блоков внутри
+    полей переменные, поэтому машина это число не использует напрямую.
+    Значение — константа компиляции: по ней строится цепочка
+    переходов 'пересечь разделитель' в генераторах слоя 3 и фазах
+    CALL/RET. Именно здесь 'шаг к вызывающему = K_c + D_c + 1 полей'
+    превращается в конкретное число.
+
+    Соглашение о позиции 'на поле i': головка стоит на разделителе
+    непосредственно слева от содержимого поля i; для поля 0 это
+    сам маркер '$'. Дальность до MARK соседа и до любого его
+    разделителя считается одинаково.
     """
+    F_cur = frame_field_count(K_cur, D_cur)
+    if not 0 <= field_idx < F_cur:
+        raise IndexError(f'field_idx {field_idx} out of range [0, {F_cur})')
+    F_nb = frame_field_count(K_nb, D_nb)
+    if not 0 <= target_field < F_nb:
+        raise IndexError(f'target_field {target_field} out of range [0, {F_nb})')
+    if direction == +1:
+        return (F_cur - field_idx) + target_field
+    if direction == -1:
+        return field_idx + target_field
+    raise ValueError(f'direction must be +1 or -1, got {direction}')
 
 
 # ─────────────────────────────────────────────────────────────
@@ -186,8 +242,45 @@ def test_negative():
     """Dispatch по неизвестному ret; RET при пустом стеке → q_error,
     дом не повреждён."""
 
+def test_layer2():
+    # — счёт полей и индексы —
+    assert frame_field_count(3, 2) == 6
+    assert (slot_field(3, 2, 0), slot_field(3, 2, 2)) == (0, 2)
+    assert (temp_field(3, 2, 0), temp_field(3, 2, 1)) == (3, 4)
+    assert ret_field(3, 2) == 5
+
+    # — симметрия: из A в поле b правого соседа столько же, сколько
+    #   обратно из поля b соседа в A —
+    for K1, D1 in [(1, 1), (3, 2), (0, 4), (5, 0)]:
+        for K2, D2 in [(1, 0), (2, 2), (0, 1)]:
+            F1, F2 = frame_field_count(K1, D1), frame_field_count(K2, D2)
+            for a in range(F1):
+                for b in range(F2):
+                    assert frame_offset(K1, D1, a, +1, K2, D2, b) == \
+                           frame_offset(K2, D2, b, -1, K1, D1, a)
+
+    # — контрольный пример из текста: main(K=1,D=1) → f(K=1,D=1),
+    #   из ret дома в слот s0 кадра f — 2 поля (ret + MARK),
+    #   из T0 дома в T0 кадра f — 3 поля (ret, MARK, s0) —
+    assert frame_offset(1, 1, ret_field(1, 1), +1, 1, 1, slot_field(1, 1, 0)) == 2
+    assert frame_offset(1, 1, temp_field(1, 1, 0), +1, 1, 1, temp_field(1, 1, 0)) == 3
+
+    # — негативные —
+    for bad in (lambda: frame_field_count(-1, 0),
+                lambda: slot_field(3, 2, 3),
+                lambda: frame_offset(1, 1, 5, +1, 1, 1, 0),   # field_idx вне кадра
+                lambda: frame_offset(1, 1, 0, 0, 1, 1, 0)):   # не направление
+        try:
+            bad(); assert False
+        except (ValueError, IndexError):
+            pass
+
+    print('layer 2: ok')
+
+
 if __name__ == '__main__':
     test_fixed_cases()
     test_random()
     test_negative()
+    test_layer2()
     print('sound_stack: all tests passed')
