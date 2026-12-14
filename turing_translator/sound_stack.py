@@ -18,11 +18,10 @@ SEP   = '#'   # разделитель полей
 ONE   = '1'   # разряд унарной записи
 CRUMB = 'x'   # хлебная крошка копировальных макросов
 BLANK = '_'   # пустая клетка; первый BLANK правее стека = конец стека
+DEAD   = '0'   # погашенный разряд (мёртвый префикс поля)
 
 ERROR_STATE = 'q_error'
 ACCEPT_STATE = 'q_accept'
-
-DEAD = '0'   # погашенный разряд: мёртвая клетка содержимого поля
 
 
 # ─────────────────────────────────────────────────────────────
@@ -410,7 +409,7 @@ def copy_block_with_crumb(entry, exit_state=None):
 
     # probe: первая клетка содержимого источника
     program[(probe, ONE)] = (go_end, CRUMB, +1)   # пометить и в путь
-    program[(probe, DEAD)] = (probe, None, +1)    # мёртвый префикс источника
+    program[(probe, DEAD)] = (probe, None, +1)    # мёртвый префикс
     for sym in (SEP, BLANK):                      # пустой источник
         program[(probe, sym)] = (exit_state, None, -1)
     for sym in (MARK, CRUMB):
@@ -436,20 +435,136 @@ def copy_block_with_crumb(entry, exit_state=None):
     # check_next: клетка правее восстановленной единицы
     program[(check_next, ONE)] = (go_end, CRUMB, 0)      # цикл продолжается
     program[(check_next, SEP)] = (return_home, None, -1) # блок кончился
-    for sym in (DEAD, MARK, CRUMB, BLANK):
+    for sym in (MARK, CRUMB, BLANK):
         program[(check_next, sym)] = (ERROR_STATE, sym, 0)
 
     # return_home: влево по единицам блока к позиционной клетке
     program[(return_home, ONE)] = (return_home, None, -1)
+    program[(return_home, DEAD)] = (return_home, None, -1)
     for sym in (SEP, MARK):
         program[(return_home, sym)] = (exit_state, None, 0)
-    for sym in (DEAD, CRUMB, BLANK):
+    for sym in (CRUMB, BLANK):
         program[(return_home, sym)] = (ERROR_STATE, sym, 0)
 
     return program, exit_state
 
 
 
+
+# ─────────────────────────────────────────────────────────────
+# Слой 3.5. Операции над содержимым поля (мёртвые разряды)
+# ─────────────────────────────────────────────────────────────
+
+def _bridge(program, frm):
+    """Свежее состояние-мост: переадресует на frm без смены клетки.
+
+    Нужен там, где move_fields получает состояние, на котором уже
+    есть правила: move_fields пишет свои правила прямо на свой вход
+    и без моста перезаписал бы их."""
+    b = new_state('br')
+    for sym in ALL_SYMS:
+        program[(b, sym)] = (frm, sym, 0)
+    return b
+
+
+def erase_field_content(program, entry, exit_state, field_idx):
+    """Затир содержимого поля field_idx: единицы переводятся в DEAD,
+    поле становится пустым (мёртвый префикс без единиц).
+
+    Вход:  головка на MARK кадра.
+    Выход: exit_state, головка на MARK кадра."""
+    if field_idx < 0:
+        raise IndexError(f'field_idx must be >= 0, got {field_idx}')
+    mv, at_field = move_fields(entry, +1, field_idx)
+    program.update(mv)
+    step = new_state('ef_step')
+    for sym in (MARK, SEP):                 # якорь: MARK (поле 0) или SEP
+        program[(at_field, sym)] = (step, None, +1)
+    for sym in (ONE, BLANK, CRUMB):         # контракт входа нарушен
+        program[(at_field, sym)] = (ERROR_STATE, sym, 0)
+    program[(step, ONE)] = (step, DEAD, +1)     # гасим разряд
+    program[(step, DEAD)] = (step, None, +1)    # уже погашен — проходим
+    back = new_state('ef_back')
+    program[(step, SEP)] = (back, None, -1)     # закрывающий SEP поля
+    for sym in (ONE, DEAD, SEP):
+        program[(back, sym)] = (back, None, -1)
+    program[(back, MARK)] = (exit_state, None, 0)
+    for sym in (BLANK, CRUMB):
+        program[(back, sym)] = (ERROR_STATE, sym, 0)
+
+
+def copy_field_to_field(program, entry, exit_state, src, dst):
+    """Копия содержимого поля src в поле dst того же кадра.
+
+    Вход:  головка на MARK кадра.
+    Выход: exit_state, головка на MARK кадра.
+    src == dst — ValueError. Пустой источник (нет единиц за мёртвым
+    префиксом) — тождественный выход на MARK.
+
+    Метод: крошка на первой единице источника; на каждую единицу:
+    скан влево до MARK кадра, навигация к якорю приёмника, скан до
+    его закрывающего SEP, рипл-вставка единицы, скан влево до крошки
+    (крошка уникальна на всей ленте — скан проходит и MARK верхних
+    кадров), восстановление единицы под крошкой, шаг к следующей."""
+    if src == dst:
+        raise ValueError(f'copy_field_to_field: src == dst ({src})')
+    if src < 0 or dst < 0:
+        raise IndexError(f'negative field index: src={src}, dst={dst}')
+    mv, at_src = move_fields(entry, +1, src)
+    program.update(mv)
+    step = new_state('c2f_step')
+    for sym in (MARK, SEP):                 # якорь источника
+        program[(at_src, sym)] = (step, None, +1)
+    for sym in (ONE, BLANK, CRUMB):         # контракт входа нарушен
+        program[(at_src, sym)] = (ERROR_STATE, sym, 0)
+    loop = new_state('c2f_loop')            # головка на крошке
+    l2m = new_state('c2f_l2m')              # скан влево до MARK кадра
+    program[(step, ONE)] = (l2m, CRUMB, -1)   # сразу в скан: слева от крошки может быть DEAD
+    program[(step, DEAD)] = (step, None, +1)    # мёртвый префикс источника
+    home = new_state('c2f_home')            # источник пуст: назад к MARK
+    program[(step, SEP)] = (home, None, -1)
+    for sym in (ONE, DEAD, SEP):
+        program[(home, sym)] = (home, None, -1)
+    program[(home, MARK)] = (exit_state, None, 0)
+    for sym in (BLANK, CRUMB):
+        program[(home, sym)] = (ERROR_STATE, sym, 0)
+
+    program[(loop, CRUMB)] = (l2m, None, -1)
+    for sym in (ONE, DEAD, SEP):
+        program[(l2m, sym)] = (l2m, None, -1)
+    at_mark = new_state('c2f_am')
+    br = _bridge(program, at_mark)
+    program[(l2m, MARK)] = (br, None, 0)
+    for sym in (BLANK, CRUMB):
+        program[(l2m, sym)] = (ERROR_STATE, sym, 0)
+
+    mv2, at_dst = move_fields(br, +1, dst)
+    program.update(mv2)
+    to_sep = new_state('c2f_ts')
+    for sym in (MARK, SEP):                 # якорь приёмника
+        program[(at_dst, sym)] = (to_sep, None, +1)
+    for sym in (ONE, BLANK, CRUMB):
+        program[(at_dst, sym)] = (ERROR_STATE, sym, 0)
+    program[(to_sep, ONE)] = (to_sep, None, +1)
+    program[(to_sep, DEAD)] = (to_sep, None, +1)
+    ins = new_state('c2f_ins')
+    program[(to_sep, SEP)] = (ins, None, 0)
+    for sym in (MARK, BLANK, CRUMB):
+        program[(to_sep, sym)] = (ERROR_STATE, sym, 0)
+    ret_state = new_state('c2f_ret')
+    insert_unit(program, ins, ret_state)
+
+    # скан влево до крошки: уникальна на всей ленте — идём сквозь MARK
+    for sym in (ONE, DEAD, SEP, MARK):
+        program[(ret_state, sym)] = (ret_state, sym, -1)
+    found = new_state('c2f_fnd')
+    program[(ret_state, CRUMB)] = (found, None, 0)
+    nxt = new_state('c2f_nxt')
+    program[(found, CRUMB)] = (nxt, ONE, +1)     # восстановить, шаг вправо
+    program[(nxt, ONE)] = (loop, CRUMB, 0)       # следующая единица — новая крошка
+    program[(nxt, SEP)] = (home, None, -1)       # источник исчерпан
+    for sym in (DEAD, BLANK, MARK):
+        program[(nxt, sym)] = (ERROR_STATE, sym, 0)
 
 # ─────────────────────────────────────────────────────────────
 # Слой 4. FrameEndPhase — запоминание границы кадра
@@ -578,8 +693,8 @@ class CallPhase:
         _wire(program, entry, {MARK: (guard, None, 0),
                                SEP: (ERROR_STATE, SEP, 0),
                                ONE: (ERROR_STATE, ONE, 0),
-                               CRUMB: (ERROR_STATE, CRUMB, 0),
                                DEAD: (ERROR_STATE, DEAD, 0),
+                               CRUMB: (ERROR_STATE, CRUMB, 0),
                                BLANK: (ERROR_STATE, BLANK, 0)})
 
         # подфаза 0: до конца стека, MARK нового кадра
@@ -655,7 +770,7 @@ def insert_unit(program, entry, exit_state):
     Выход: exit_state, головка на последней записанной клетке.
     """
     carry = {}
-    for sym in (ONE, DEAD, SEP, MARK, CRUMB):
+    for sym in (ONE, DEAD, SEP, MARK, CRUMB):   
         carry[sym] = new_state('ins_carry_' + sym)
 
 
@@ -694,14 +809,14 @@ class RetCopyResult:
         # --- этап 2: посадка крошки; пустое T0 -> скан влево до MARK и выход
         first_unit = new_state('rcr_first')
         self.program[(at_t0, SEP)] = (first_unit, None, +1)
-        self.program[(first_unit, DEAD)] = (first_unit, None, +1)
         if t0_pos == 0:      # якорь T0 — сам MARK (K_f == 0)
             self.program[(at_t0, MARK)] = (first_unit, None, +1)
         empty_scan = new_state('rcr_empty')
+        self.program[(first_unit, DEAD)] = (first_unit, DEAD, +1)  # мёртвый префикс
         self.program[(first_unit, SEP)] = (empty_scan, None, -1)   # T0 пуст
         self.program[(empty_scan, ONE)] = (empty_scan, ONE, -1)
-        self.program[(empty_scan, DEAD)] = (empty_scan, None, -1)
         self.program[(empty_scan, SEP)] = (empty_scan, SEP, -1)
+        self.program[(empty_scan, DEAD)] = (empty_scan, DEAD, -1)
         self.program[(empty_scan, MARK)] = (exit_state, None, 0)
 
         loop = new_state('rcr_loop')            # головка на крошке
@@ -711,8 +826,8 @@ class RetCopyResult:
         to_anchor = new_state('rcr_to_anchor')
         self.program[(loop, CRUMB)] = (to_anchor, None, -1)
         self.program[(to_anchor, ONE)] = (to_anchor, ONE, -1)
-        self.program[(to_anchor, DEAD)] = (to_anchor, None, -1)
         at_anchor = new_state('rcr_at_anchor')  # головка на якоре T0
+        self.program[(to_anchor, DEAD)] = (to_anchor, DEAD, -1)
         self.program[(to_anchor, SEP)] = (at_anchor, None, 0)
         if t0_pos == 0:      # якорь T0 — сам MARK (K_f == 0)
             self.program[(to_anchor, MARK)] = (at_anchor, None, 0)
@@ -730,7 +845,7 @@ class RetCopyResult:
         if dst_pos == 0:     # якорь приёмника — сам MARK (K_c == 0)
             self.program[(at_dst, MARK)] = (scan_dst, None, +1)
         self.program[(scan_dst, ONE)] = (scan_dst, ONE, +1)
-        self.program[(scan_dst, DEAD)] = (scan_dst, None, +1)
+        self.program[(scan_dst, DEAD)] = (scan_dst, DEAD, +1)
         ins_entry = new_state('rcr_ins')
         self.program[(scan_dst, SEP)] = (ins_entry, None, 0)
 
@@ -740,8 +855,8 @@ class RetCopyResult:
 
         # --- этап 3e: скан влево до крошки (уехала на клетку вправо)
         self.program[(ret_state, ONE)] = (ret_state, ONE, -1)
-        self.program[(ret_state, DEAD)] = (ret_state, None, -1)
         self.program[(ret_state, SEP)] = (ret_state, SEP, -1)
+        self.program[(ret_state, DEAD)] = (ret_state, DEAD, -1)
         found = new_state('rcr_found')          # головка на крошке
         self.program[(ret_state, CRUMB)] = (found, None, 0)
 
@@ -756,8 +871,8 @@ class RetCopyResult:
         # --- этап 5: скан влево до MARK умирающего (не по смещению —
         #     все абсолютные позиции правее точки вставки уже сдвинулись)
         self.program[(exh, ONE)] = (exh, ONE, -1)
-        self.program[(exh, DEAD)] = (exh, None, -1)
         self.program[(exh, SEP)] = (exh, SEP, -1)
+        self.program[(exh, DEAD)] = (exh, DEAD, -1)
 
         # --- этап 6: передача управления — контракт фазы: головка на MARK
         self.program[(exh, MARK)] = (exit_state, None, 0)
@@ -784,8 +899,8 @@ class RetEraseFrame:
         _wire(program, entry, {MARK: (guard, None, 0),
                                SEP: (ERROR_STATE, SEP, 0),
                                ONE: (ERROR_STATE, ONE, 0),
-                               CRUMB: (ERROR_STATE, CRUMB, 0),
                                DEAD: (ERROR_STATE, DEAD, 0),
+                               CRUMB: (ERROR_STATE, CRUMB, 0),
                                BLANK: (ERROR_STATE, BLANK, 0)})
 
         # Затир кадра целиком. Кадр умирающий — верхний, поэтому скан
@@ -842,9 +957,10 @@ class RetDispatch:
             # st: головка на клетке содержимого ret (ONE или закрывающий SEP)
             if i < M:
                 self.program[(st, ONE)] = (states[i + 1], None, +1)
+                self.program[(st, DEAD)] = (st, DEAD, +1)
             else:
                 self.program[(st, ONE)] = (ERROR_STATE, ONE, 0)
-            for sym in (MARK, CRUMB, BLANK):
+            for sym in (MARK, DEAD, CRUMB, BLANK):
                 self.program[(st, sym)] = (ERROR_STATE, sym, 0)
 
             if i in continuations:
@@ -864,7 +980,7 @@ class RetDispatch:
                 fuse_l = new_state('rd_fsl')
                 self.program[(at_mark, MARK)] = (fuse, None, 0)
                 self.program[(fuse, MARK)] = (fuse_l, None, -1)
-                for fsym in (ONE, SEP, CRUMB):
+                for fsym in (ONE, DEAD, SEP, CRUMB):
                     self.program[(fuse_l, fsym)] = (er.entry, fsym, +1)
                 self.program[(fuse_l, BLANK)] = (ERROR_STATE, BLANK, 0)
 
@@ -873,6 +989,7 @@ class RetDispatch:
                 self.program[(walk, BLANK)] = (walk, None, -1)
                 self.program[(walk, SEP)] = (walk, None, -1)
                 self.program[(walk, ONE)] = (walk, None, -1)
+                self.program[(walk, DEAD)] = (walk, None, -1)
                 self.program[(walk, MARK)] = (continuations[i], None, 0)
                 self.exit_states[i] = continuations[i]
             else:
@@ -906,137 +1023,6 @@ def build_ret(K_f, D_f, K_c, D_c, dst_temp, continuations):
             self.entry = entry
 
     return RetPhase(program, entry)
-
-
-
-# ─────────────────────────────────────────────────────────────
-# Слой 3.5. Макросы M1: затир и копирование полей кадра
-# ─────────────────────────────────────────────────────────────
-
-def erase_field_content(program, entry, exit_state, field_idx):
-    """
-    Затер содержимое поля field_idx текущего кадра: все единицы -> DEAD.
-
-    Контракт: вход/выход — головка на MARK кадра.
-    Инвариант содержания поля DEAD* ONE* сохраняется (затир даёт
-    целиком мёртвый префикс). Пустое поле — тождественный путь.
-    """
-    mv, at_anchor = move_fields(entry, +1, field_idx)
-    program.update(mv)
-    step = new_state('efs')
-    anchor_sym = MARK if field_idx == 0 else SEP
-    program[(at_anchor, anchor_sym)] = (step, None, +1)
-    for sym in (ONE, DEAD, CRUMB, BLANK):
-        program[(at_anchor, sym)] = (ERROR_STATE, sym, 0)
-    # затир: ONE -> DEAD, DEAD проходит, закрывающий SEP кончает
-    ez = new_state('efe')
-    sl = new_state('efl')
-    program[(step, ONE)] = (ez, DEAD, +1)
-    program[(step, DEAD)] = (ez, None, +1)
-    program[(step, SEP)] = (sl, None, -1)          # пустое поле
-    for sym in (MARK, CRUMB, BLANK):
-        program[(step, sym)] = (ERROR_STATE, sym, 0)
-    program[(ez, ONE)] = (ez, DEAD, +1)
-    program[(ez, DEAD)] = (ez, None, +1)
-    program[(ez, SEP)] = (sl, None, -1)
-    for sym in (MARK, CRUMB, BLANK):
-        program[(ez, sym)] = (ERROR_STATE, sym, 0)
-    # доскан влево до MARK кадра (контракт выхода)
-    program[(sl, ONE)] = (sl, None, -1)
-    program[(sl, DEAD)] = (sl, None, -1)
-    program[(sl, SEP)] = (sl, None, -1)
-    program[(sl, MARK)] = (exit_state, None, 0)
-    for sym in (CRUMB, BLANK):
-        program[(sl, sym)] = (ERROR_STATE, sym, 0)
-
-
-def copy_field_to_field(program, entry, exit_state, src, dst):
-    """
-    Скопировать единицы поля src в поле dst текущего кадра (приписать
-    к содержимому приёмника вставкой перед его закрывающим SEP;
-    копируются только единицы — мёртвый префикс источника не участвует).
-
-    Контракт: вход/выход — головка на MARK кадра.
-    src == dst запрещено: вставка в копируемое поле разрушила бы
-    маршрут крошки. Пустой источник — тождественный путь.
-    """
-    if src == dst:
-        raise ValueError('src == dst')
-    mv0, at_src = move_fields(entry, +1, src)
-    program.update(mv0)
-    step = new_state('cfs')
-    anchor_sym = MARK if src == 0 else SEP
-    program[(at_src, anchor_sym)] = (step, None, +1)
-    for sym in (ONE, DEAD, CRUMB, BLANK):
-        program[(at_src, sym)] = (ERROR_STATE, sym, 0)
-    # пропуск мёртвого префикса источника
-    skip = new_state('cfp')
-    program[(step, DEAD)] = (skip, None, +1)
-    program[(skip, DEAD)] = (skip, None, +1)
-    # пустой источник (только префикс): скан влево до MARK — тождественный выход
-    home = new_state('cfh')
-    program[(skip, SEP)] = (home, None, -1)
-    program[(step, SEP)] = (home, None, -1)   # пустой источник без префикса
-    # крошка на первой единице источника
-    loop = new_state('cfl')
-    program[(step, ONE)] = (loop, CRUMB, 0)
-    program[(skip, ONE)] = (loop, CRUMB, 0)
-    # home: скан влево по содержимому и разделителям до MARK кадра
-    program[(home, ONE)] = (home, None, -1)
-    program[(home, DEAD)] = (home, None, -1)
-    program[(home, SEP)] = (home, None, -1)
-    program[(home, MARK)] = (exit_state, None, 0)
-    for sym in (CRUMB, BLANK):
-        program[(home, sym)] = (ERROR_STATE, sym, 0)
-    # цикл: от крошки влево по единицам источника до якоря
-    anc = new_state('cfa')
-    program[(loop, CRUMB)] = (anc, None, -1)
-    program[(anc, ONE)] = (anc, None, -1)
-    program[(anc, DEAD)] = (anc, None, -1)
-    at_anc = new_state('cfA')
-    program[(anc, SEP)] = (at_anc, None, 0)
-    if src == 0:
-        program[(anc, MARK)] = (at_anc, None, 0)
-    for sym in (CRUMB, BLANK):
-        program[(anc, sym)] = (ERROR_STATE, sym, 0)
-    # якорь источника -> якорь приёмника (статичное смещение: рипл не
-    # меняет числа позиционных клеток, только их позиции)
-    mv, at_dst = move_fields(at_anc, -1 if dst < src else +1, abs(dst - src))
-    program.update(mv)
-    # шаг на содержимое приёмника, скан вправо до закрывающего SEP
-    sdst = new_state('cfS')
-    dst_sym = MARK if dst == 0 else SEP
-    program[(at_dst, dst_sym)] = (sdst, None, +1)
-    for sym in (ONE, DEAD, CRUMB, BLANK):
-        program[(at_dst, sym)] = (ERROR_STATE, sym, 0)
-    program[(sdst, ONE)] = (sdst, None, +1)
-    program[(sdst, DEAD)] = (sdst, None, +1)
-    ins = new_state('cfI')
-    program[(sdst, SEP)] = (ins, None, 0)
-    for sym in (MARK, CRUMB, BLANK):
-        program[(sdst, sym)] = (ERROR_STATE, sym, 0)
-    # рипл-вставка; выход — на последней записанной клетке (конец стека)
-    retst = new_state('cfR')
-    insert_unit(program, ins, retst)
-    # скан влево до крошки: через содержимое и границы кадров (крошка
-    # уникальна на всей ленте; рипл всегда доходит до конца стека)
-    rl = new_state('cfL')
-    program[(retst, ONE)] = (rl, None, -1)
-    program[(retst, SEP)] = (rl, None, -1)
-    program[(rl, ONE)] = (rl, None, -1)
-    program[(rl, DEAD)] = (rl, None, -1)
-    program[(rl, SEP)] = (rl, None, -1)
-    program[(rl, MARK)] = (rl, None, -1)
-    found = new_state('cfF')
-    program[(rl, CRUMB)] = (found, None, 0)
-    program[(rl, BLANK)] = (ERROR_STATE, BLANK, 0)
-    # восстановить единицу под крошкой, шагнуть вправо
-    nxt = new_state('cfN')
-    program[(found, CRUMB)] = (nxt, ONE, +1)
-    program[(nxt, ONE)] = (loop, CRUMB, 0)         # следующая единица
-    program[(nxt, SEP)] = (home, None, -1)         # источник исчерпан
-    for sym in (DEAD, MARK, CRUMB, BLANK):
-        program[(nxt, sym)] = (ERROR_STATE, sym, 0)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1148,14 +1134,8 @@ def body_writes(tape, head, K_f, D_f, t0_len, ret_len):
     return tp
 
 
-
-# ─────────────────────────────────────────────────────────────
-# Оракулы M1: поля с мёртвым префиксом
-# ─────────────────────────────────────────────────────────────
-
 def frame_d_cells(vals):
-    """Клетки кадра: MARK, затем для каждого поля (units, dead):
-    DEAD*dead + ONE*units + SEP."""
+    """Кадр из [(units, dead), ...]: MARK, на каждое поле содержимое и SEP."""
     cells = [MARK]
     for units, dead in vals:
         cells += [DEAD] * dead + [ONE] * units + [SEP]
@@ -1163,33 +1143,35 @@ def frame_d_cells(vals):
 
 
 def oracle_erase_field(tape, head, K, D, idx):
-    """Симуляция затира поля idx: единицы -> DEAD, головка на месте."""
-    nt = dict(tape)
-    cf = frame_fields(nt, head, K, D)
-    anch, n, w = cf[idx]
-    for p in range(anch + 1, anch + 1 + w):
-        if nt.get(p) == ONE:
-            nt[p] = DEAD
-    return nt, head
+    """Затир поля idx: все единицы -> DEAD. → (лента, головка)."""
+    tp = dict(tape)
+    ff = frame_fields(tp, head, K, D)
+    pos, n, w = ff[idx]
+    j = pos + 1
+    while tp.get(j, BLANK) == DEAD:
+        j += 1
+    for k in range(n):
+        tp[j + k] = DEAD
+    return tp, head
 
 
 def oracle_copy_field(tape, head, K, D, src, dst):
-    """Симуляция копии поля src -> dst: n_src единиц источника
-    вставляются риплом перед закрывающим SEP приёмника; всё правее
-    (включая верхние кадры) сдвигается на n_src. Головка на месте."""
-    nt = dict(tape)
-    cf = frame_fields(nt, head, K, D)
-    n_src = cf[src][1]
+    """Копия поля src в поле dst: рипл-вставка единиц источника перед
+    закрывающим SEP приёмника. → (лента, головка)."""
+    if src == dst:
+        raise ValueError('oracle_copy_field: src == dst')
+    tp = dict(tape)
+    ff = frame_fields(tp, head, K, D)
+    n_src = ff[src][1]
     if n_src == 0:
-        return nt, head
-    d_anch, _, d_w = cf[dst]
-    closing = d_anch + 1 + d_w
-    for p in sorted((p for p in nt if p >= closing), reverse=True):
-        nt[p + n_src] = nt.pop(p)
+        return tp, head
+    dpos, _nd, dw = ff[dst]
+    closing = dpos + 1 + dw
+    for p in sorted((p for p in tp if p >= closing), reverse=True):
+        tp[p + n_src] = tp.pop(p)
     for k in range(n_src):
-        nt[closing + k] = ONE
-    return nt, head
-
+        tp[closing + k] = ONE
+    return tp, head
 
 def test_fixed_cases():
     """Одиночный CALL/RET; два кадра в стеке; n_args=0; ret=1..4."""
@@ -1677,7 +1659,7 @@ def test_layer5_append_sep():
     def put_mark(entry, exit_state):
         walk = new_state('pmw')
         program = {}
-        for sym in (MARK, SEP, ONE, CRUMB):
+        for sym in (MARK, SEP, ONE, DEAD, CRUMB):
             program[(entry, sym)] = (walk, None, +1)
             program[(walk, sym)] = (walk, None, +1)
         program[(walk, BLANK)] = (exit_state, MARK, 0)
@@ -1921,110 +1903,99 @@ def test_ret_erase():
 
     print('layer 6 (RetEraseFrame): ok')
 
-
 def test_m1_macros():
-    """M1: затир и копирование полей — машина ↔ оракул.
-    Стек из трёх кадров, работаем в среднем; сверка по ленте, головке,
-    крошкам и инварианту префикса DEAD* ONE*."""
+    """Слой 3.5: затир и копия полей; сверка машина ↔ оракул по шагам."""
     import random
     rng = random.Random(20261215)
 
-    def check_fields(tape, head, K, D, tag):
-        cf = frame_fields(tape, head, K, D)
-        for f in cf:
-            anch, n, w = cf[f]
-            seen = False
-            for p in range(anch + 1, anch + 1 + w):
-                c = tape.get(p, BLANK)
-                assert c in (ONE, DEAD), f'{tag}: поле {f}, клетка {p}: {c!r}'
-                if c == ONE:
-                    seen = True
-                else:
-                    assert not seen, f'{tag}: поле {f}: нарушен префикс'
-
-    def run_op(tape, head, K, D, op, tag):
-        prog = {}
-        ent = new_state('m1e')
-        ex = new_state('m1x')
-        if op[0] == 'erase':
-            erase_field_content(prog, ent, ex, op[1])
-            ot, oh = oracle_erase_field(tape, head, K, D, op[1])
-        else:
-            _, src, dst = op
-            copy_field_to_field(prog, ent, ex, src, dst)
-            ot, oh = oracle_copy_field(tape, head, K, D, src, dst)
-        tp, h, s = run_steps(prog, ent, tape, head)
-        assert s == ex, f'{tag}: исход {s}'
-        assert tp == ot, (f'{tag}: лента != оракулу\n'
-                          f'машина: {sorted(tp.items())}\n'
-                          f'оракул: {sorted(ot.items())}')
-        assert h == oh, f'{tag}: головка {h} != {oh}'
+    def no_crumb(tp, tag):
         assert not any(c == CRUMB for c in tp.values()), f'{tag}: крошка на ленте'
-        check_fields(tp, head, K, D, tag)
-        return tp, h
 
-    def build(home, mid, top):
-        cells = frame_d_cells(home) + frame_d_cells(mid) + frame_d_cells(top)
-        return tape_from_cells(cells), len(frame_d_cells(home))
+    def invariant(tp, mark, F, tag):
+        pos = mark
+        for f in range(F):
+            j = pos + 1
+            while tp.get(j, BLANK) == DEAD:
+                j += 1
+            while tp.get(j, BLANK) == ONE:
+                j += 1
+            assert tp.get(j, BLANK) == SEP, f'{tag}: инвариант нарушен (поле {f})'
+            pos = j
 
-    # ── фиксированные кейсы (K=1, D=2: s0, T0, T1, ret) ───────────────
-    # 1) затир живого поля
-    tape, head = build([(1, 0)], [(1, 0), (2, 0), (1, 0), (1, 0)], [(1, 0)])
-    tape, head = run_op(tape, head, 1, 2, ('erase', 1), 'E1')
-    # 2) затир поля с мёртвым префиксом
-    tape, head = build([(1, 0)], [(1, 0), (2, 1), (0, 0), (1, 0)], [(1, 0)])
-    tape, head = run_op(tape, head, 1, 2, ('erase', 1), 'E2')
-    # 3) затир пустого поля
-    tape, head = build([(1, 0)], [(1, 0), (0, 0), (0, 0), (1, 0)], [(1, 0)])
-    tape, head = run_op(tape, head, 1, 2, ('erase', 1), 'E3')
-    # 4) копия: приёмник правее источника
-    tape, head = build([(1, 0)], [(1, 0), (2, 0), (1, 0), (1, 0)], [(1, 0)])
-    tape, head = run_op(tape, head, 1, 2, ('copy', 0, 1), 'C1')
-    # 5) копия: приёмник левее источника (рипл сдвигает источник)
-    tape, head = build([(1, 0)], [(1, 0), (2, 0), (1, 0), (1, 0)], [(1, 0)])
-    tape, head = run_op(tape, head, 1, 2, ('copy', 1, 0), 'C2')
-    # 6) копия пустого источника (только мёртвый префикс)
-    tape, head = build([(1, 0)], [(1, 0), (0, 2), (1, 0), (1, 0)], [(1, 0)])
-    tape, head = run_op(tape, head, 1, 2, ('copy', 1, 2), 'C3')
-    # 7) источник с префиксом, приёмник с префиксом
-    tape, head = build([(1, 0)], [(1, 0), (2, 1), (1, 2), (1, 0)], [(1, 0)])
-    tape, head = run_op(tape, head, 1, 2, ('copy', 1, 2), 'C4')
-    # 8) src == dst — ValueError
+    def apply_ops(tape, head, F, ops, tag):
+        cur_tape, cur_head = tape, head
+        for k, op in enumerate(ops):
+            prog = {}
+            entry = new_state(f't{k}')
+            exit_s = new_state(f'x{k}')
+            if op[0] == 'erase':
+                erase_field_content(prog, entry, exit_s, op[1])
+                ot, oh = oracle_erase_field(cur_tape, cur_head, 0, F - 1, op[1])
+            else:
+                copy_field_to_field(prog, entry, exit_s, op[1], op[2])
+                ot, oh = oracle_copy_field(cur_tape, cur_head, 0, F - 1, op[1], op[2])
+            tp, h, s = run_steps(prog, entry, cur_tape, cur_head)
+            tg = f'{tag}.op{k}({op[0]})'
+            assert s == exit_s, f'{tg}: исход {s}'
+            assert h == oh, f'{tg}: головка {h} != {oh}'
+            assert tp == ot, (f'{tg}: лента != оракулу\n'
+                              f'машина: {sorted(tp.items())}\n'
+                              f'оракул: {sorted(ot.items())}')
+            no_crumb(tp, tg)
+            invariant(tp, cur_head, F, tg)
+            cur_tape, cur_head = tp, h
+        return cur_tape, cur_head
+
+    # затир: живое поле, мёртвое поле, пустое поле
+    apply_ops(tape_from_cells(frame_d_cells([(3, 0), (1, 0), (1, 0)])), 0, 3,
+              [('erase', 0)], 'E1')
+    apply_ops(tape_from_cells(frame_d_cells([(1, 0), (2, 2), (1, 0)])), 0, 3,
+              [('erase', 1)], 'E2')
+    apply_ops(tape_from_cells(frame_d_cells([(1, 0), (0, 0), (1, 0)])), 0, 3,
+              [('erase', 1)], 'E3')
+    # копии: вправо, влево, dst=0, источник без единиц (только DEAD), пустой источник
+    apply_ops(tape_from_cells(frame_d_cells([(2, 1), (1, 0), (0, 1), (1, 0)])), 0, 4,
+              [('copy', 0, 2)], 'C1')
+    apply_ops(tape_from_cells(frame_d_cells([(2, 1), (1, 0), (0, 1), (1, 0)])), 0, 4,
+              [('copy', 2, 0)], 'C2')
+    apply_ops(tape_from_cells(frame_d_cells([(0, 1), (1, 0), (3, 2), (1, 0)])), 0, 4,
+              [('copy', 1, 0)], 'C3')
+    apply_ops(tape_from_cells(frame_d_cells([(1, 0), (2, 2), (1, 0), (1, 0)])), 0, 4,
+              [('copy', 1, 3)], 'C4')
+    apply_ops(tape_from_cells(frame_d_cells([(1, 0), (0, 0), (2, 0), (1, 0)])), 0, 4,
+              [('copy', 1, 2)], 'C5')
+    # src == dst — ValueError
+    prog, entry, exit_s = {}, new_state('tx'), 'xd'
     try:
-        copy_field_to_field({}, 'e0', 'x0', 1, 1)
-        assert False, 'C5: нет ValueError'
+        copy_field_to_field(prog, entry, exit_s, 1, 1)
+        assert False, 'X0: нет ValueError'
     except ValueError:
         pass
-
-    # ── цепочка в среднем кадре ────────────────────────────────────────
-    # затир T0 -> копия s0->T0 -> копия T0->s0
-    tape, head = build([(1, 0)], [(1, 0), (3, 0), (1, 0), (1, 0)], [(1, 0)])
-    tape, head = run_op(tape, head, 1, 2, ('erase', 1), 'X1')
-    tape, head = run_op(tape, head, 1, 2, ('copy', 0, 1), 'X2')
-    tape, head = run_op(tape, head, 1, 2, ('copy', 1, 0), 'X3')
-
-    # ── случайные геометрии ───────────────────────────────────────────
+    # цепочка в среднем кадре трёхкадрового стека:
+    # затир T0 -> копия s0->T0 -> копия T0->s1
+    vals_home = [(1, 0), (1, 0), (1, 0)]
+    vals_mid = [(2, 1), (1, 0), (0, 2), (1, 0)]   # s0, s1, T0, ret: K=2, D=1
+    vals_top = [(1, 0), (3, 0), (1, 0)]
+    cells = frame_d_cells(vals_home) + frame_d_cells(vals_mid) + frame_d_cells(vals_top)
+    apply_ops(tape_from_cells(cells), len(frame_d_cells(vals_home)), 4,
+              [('erase', 2), ('copy', 0, 2), ('copy', 2, 1)], 'X')
+    # случайные геометрии и цепочки операций
     for trial in range(60):
         K = rng.randrange(0, 4)
         D = rng.randrange(1, 4)
         F = K + D + 1
-        mid = [(rng.randrange(0, 5), rng.randrange(0, 3)) for _ in range(F)]
-        home = [(rng.randrange(0, 4), 0) for _ in range(2)]
-        top = [(rng.randrange(0, 4), rng.randrange(0, 2)) for _ in range(2)]
-        tape, head = build(home, mid, top)
-        for step in range(rng.randrange(1, 4)):
+        vals = [(rng.randrange(0, 5), rng.randrange(0, 2)) for _ in range(F)]
+        n_ops = rng.randrange(1, 4)
+        ops = []
+        for _ in range(n_ops):
             if rng.random() < 0.5:
-                op = ('erase', rng.randrange(0, F))
+                ops.append(('erase', rng.randrange(0, F)))
             else:
-                src = rng.randrange(0, F)
-                dst = rng.randrange(0, F)
-                if dst == src:
-                    dst = (dst + 1) % F
-                op = ('copy', src, dst)
-            tag = f'R{trial}.{step}:{op}'
-            tape, head = run_op(tape, head, K, D, op, tag)
-    print('M1 macros (затир/копия полей, сверка с оракулом): ok')
-
+                s_, d_ = rng.sample(range(F), 2)
+                ops.append(('copy', s_, d_))
+        apply_ops(tape_from_cells(frame_d_cells(vals)), 0, F, ops,
+                  f'R{trial}(K={K},D={D})')
+    print('layer 3.5 (затир и копия полей, 60 геометрий): ok')
 
 if __name__ == '__main__':
     test_fixed_cases()
