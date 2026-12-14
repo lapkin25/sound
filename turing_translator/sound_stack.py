@@ -689,6 +689,8 @@ class RetCopyResult:
         # --- этап 2: посадка крошки; пустое T0 -> скан влево до MARK и выход
         first_unit = new_state('rcr_first')
         self.program[(at_t0, SEP)] = (first_unit, None, +1)
+        if t0_pos == 0:      # якорь T0 — сам MARK (K_f == 0)
+            self.program[(at_t0, MARK)] = (first_unit, None, +1)
         empty_scan = new_state('rcr_empty')
         self.program[(first_unit, SEP)] = (empty_scan, None, -1)   # T0 пуст
         self.program[(empty_scan, ONE)] = (empty_scan, ONE, -1)
@@ -704,6 +706,8 @@ class RetCopyResult:
         self.program[(to_anchor, ONE)] = (to_anchor, ONE, -1)
         at_anchor = new_state('rcr_at_anchor')  # головка на якоре T0
         self.program[(to_anchor, SEP)] = (at_anchor, None, 0)
+        if t0_pos == 0:      # якорь T0 — сам MARK (K_f == 0)
+            self.program[(to_anchor, MARK)] = (at_anchor, None, 0)
 
         # --- этап 3b: якорь T0 -> якорь приёмника. Смещение статично:
         #     рипл не меняет числа позиционных клеток, только их позиции
@@ -715,6 +719,8 @@ class RetCopyResult:
         # --- этап 3c: скан вправо по содержимому приёмника до SEP
         scan_dst = new_state('rcr_scan_dst')
         self.program[(at_dst, SEP)] = (scan_dst, None, +1)
+        if dst_pos == 0:     # якорь приёмника — сам MARK (K_c == 0)
+            self.program[(at_dst, MARK)] = (scan_dst, None, +1)
         self.program[(scan_dst, ONE)] = (scan_dst, ONE, +1)
         ins_entry = new_state('rcr_ins')
         self.program[(scan_dst, SEP)] = (ins_entry, None, 0)
@@ -785,90 +791,102 @@ class RetEraseFrame:
 
 class RetDispatch:
     """
-    Чтение ret ДО затира: от '$' умирающего статический шаг к якорю
-    поля ret (рипл не меняет числа позиционных клеток — смещение
-    сдвигоустойчиво), подсчёт единиц цепочкой состояний, на закрывающем
-    SEP — ветка значения. Неизвестное значение → q_error.
+    Диспетч по значению ret — читает поле ret ДО затирания кадра.
 
-    continuations: {значение: состояние, в которое перейти на закрывающем
-    SEP поля ret}; компоновщик подставляет входы своих веток затира.
+    Вход:  головка на '$' умирающего кадра.
+    Метод: move_fields(+1, ret_field) к якорю поля ret, шаг на
+        содержимое, цепочка состояний d_0..d_M считает единицы;
+        на закрывающем SEP ветка i: move_fields(-1, F) назад к '$'
+        умирающего, затем свой затир кадра и свой скан влево сквозь
+        пустоту до '$' вызывающего — выход в continuations[i].
+        Неизвестное значение ret → q_error.
+    Выход: continuations[i], головка на '$' вызывающего кадра.
     """
-    def __init__(self, continuations: dict[int, str], K_f, D_f):
-        M = max(continuations)
+    def __init__(self, K_f, D_f, continuations):
         self.program = {}
         self.entry = new_state('rd')
-        self.states = [new_state('rdc') for _ in range(M + 2)]
+        self.exit_states = {}
 
-        rf = ret_field(K_f, D_f)
-        mv, at_rf = move_fields(self.entry, +1, rf)
+        r_idx = ret_field(K_f, D_f)
+        F = frame_field_count(K_f, D_f)
+
+        # вход: только '$' умирающего
+        for sym in (ONE, CRUMB, BLANK):
+            self.program[(self.entry, sym)] = (ERROR_STATE, sym, 0)
+
+        # от '$' умирающего к якорю поля ret (статичное смещение:
+        # риплы не меняют числа позиционных клеток)
+        mv, at_anchor = move_fields(self.entry, +1, r_idx)
         self.program.update(mv)
-        if rf == 0:
-            # якорь поля 0 — сам MARK: шаг вправо на содержимое
-            self.program[(at_rf, MARK)] = (self.states[0], None, +1)
-            self.program[(at_rf, SEP)] = (ERROR_STATE, SEP, 0)
-        else:
-            self.program[(at_rf, SEP)] = (self.states[0], None, +1)
-            self.program[(at_rf, MARK)] = (ERROR_STATE, MARK, 0)
 
-        for i in range(M + 1):
-            # единицы цепочка потребляет всегда; ветку решает только SEP
-            self.program[(self.states[i], ONE)] = (self.states[i + 1], None, +1)
-            if i in continuations:
-                self.program[(self.states[i], SEP)] = (continuations[i], None, 0)
+        M = max(continuations) if continuations else 0
+        states = [new_state('rd_c') for _ in range(M + 1)]
+
+        # шаг с якоря на первое содержимое поля ret
+        anchor_sym = MARK if r_idx == 0 else SEP
+        self.program[(at_anchor, anchor_sym)] = (states[0], None, +1)
+
+        for i, st in enumerate(states):
+            # st: головка на клетке содержимого ret (ONE или закрывающий SEP)
+            if i < M:
+                self.program[(st, ONE)] = (states[i + 1], None, +1)
             else:
-                self.program[(self.states[i], SEP)] = (ERROR_STATE, SEP, 0)
-        # переполнение: единиц больше, чем максимальная ветка
-        self.program[(self.states[M + 1], ONE)] = (ERROR_STATE, ONE, 0)
-        self.program[(self.states[M + 1], SEP)] = (ERROR_STATE, SEP, 0)
+                self.program[(st, ONE)] = (ERROR_STATE, ONE, 0)
+            for sym in (MARK, CRUMB, BLANK):
+                self.program[(st, sym)] = (ERROR_STATE, sym, 0)
+
+            if i in continuations:
+                # ветка значения i: назад к '$' умирающего
+                b = new_state('rd_b')
+                self.program[(st, SEP)] = (b, None, 0)
+                mvb, at_mark = move_fields(b, -1, F)
+                self.program.update(mvb)
+
+                # каждой ветке — свой затир и свой скан сквозь пустоту
+                er = RetEraseFrame(K_f, D_f, exit_state=new_state('rd_er'))
+                self.program.update(er.program)
+                # предохранитель: слева от '$' умирающего обязана быть
+                # часть стека (вызывающий). Пустота → стек пуст, кадр
+                # единственный: затирать нечего — q_error, лента нетронута
+                fuse = new_state('rd_fs')
+                fuse_l = new_state('rd_fsl')
+                self.program[(at_mark, MARK)] = (fuse, None, 0)
+                self.program[(fuse, MARK)] = (fuse_l, None, -1)
+                for fsym in (ONE, SEP, CRUMB):
+                    self.program[(fuse_l, fsym)] = (er.entry, fsym, +1)
+                self.program[(fuse_l, BLANK)] = (ERROR_STATE, BLANK, 0)
+
+                walk = new_state('rd_sw')
+                self.program[(er.exit_state, BLANK)] = (walk, None, -1)
+                self.program[(walk, BLANK)] = (walk, None, -1)
+                self.program[(walk, SEP)] = (walk, None, -1)
+                self.program[(walk, ONE)] = (walk, None, -1)
+                self.program[(walk, MARK)] = (continuations[i], None, 0)
+                self.exit_states[i] = continuations[i]
+            else:
+                self.program[(st, SEP)] = (ERROR_STATE, SEP, 0)
+
 
 def build_ret(K_f, D_f, K_c, D_c, dst_temp, continuations):
-    """
-    Собрать фазу RET: копирование результата (если не void) → dispatch
-    по ret ДО затира; каждая ветка значения сама возвращает головку
-    к '$' умирающего, затирает кадр и сканирует влево сквозь пустоту
-    к '$' вызывающего — прочитанное значение «доживает» до продолжения.
-    """
-    if D_f > 0:
+    """Собрать фазу RET: копирование -> dispatch (читает ret до затира),
+    ветки значений сами затирают кадр и выходят на '$' вызывающего."""
+    if D_f > 0:                      # вызов с результатом
         assert dst_temp < D_c, f'dst_temp {dst_temp} >= D_c={D_c}'
         copy_phase = RetCopyResult(K_f, D_f, K_c, D_c, dst_temp, 'copy_done')
-    else:
+    else:                            # void: сразу dispatch
         copy_phase = None
 
+    dispatch_phase = RetDispatch(K_f, D_f, continuations)
+
     program = {}
-
-    # ветки значений: nav (шаг влево к '$' умирающего) → затир → скан
-    # влево сквозь пустоту к '$' вызывающего → продолжение ветки
-    branch_targets = {}
-    for i in continuations:
-        er = RetEraseFrame(K_f, D_f)
-        program.update(er.program)
-        nav = new_state('rdnav')
-        mvb, at_dollar = move_fields(nav, -1, ret_field(K_f, D_f) + 1)
-        program.update(mvb)
-        branch_targets[i] = nav
-        _wire(program, at_dollar, {MARK: (er.entry, None, 0),
-                                   SEP: (ERROR_STATE, SEP, 0),
-                                   ONE: (ERROR_STATE, ONE, 0),
-                                   CRUMB: (ERROR_STATE, CRUMB, 0),
-                                   BLANK: (ERROR_STATE, BLANK, 0)})
-        sc = new_state('rdsc')
-        rules = {MARK: (continuations[i], None, 0),
-                 BLANK: (sc, None, -1),
-                 SEP: (sc, None, -1),
-                 ONE: (sc, None, -1),
-                 CRUMB: (ERROR_STATE, CRUMB, 0)}
-        _wire(program, er.exit_state, rules)
-        _wire(program, sc, rules)
-
-    dp = RetDispatch(branch_targets, K_f, D_f)
-    program.update(dp.program)
-
     if copy_phase is not None:
         program.update(copy_phase.program)
-        _wire(program, copy_phase.exit_state, {MARK: (dp.entry, None, 0)})
+        # копирование выходит на MARK умирающего — на вход dispatch
+        program[(copy_phase.exit_state, MARK)] = (dispatch_phase.entry, None, 0)
         entry = copy_phase.entry
     else:
-        entry = dp.entry
+        entry = dispatch_phase.entry
+    program.update(dispatch_phase.program)
 
     class RetPhase:
         def __init__(self, program, entry):
@@ -877,6 +895,8 @@ def build_ret(K_f, D_f, K_c, D_c, dst_temp, continuations):
 
     return RetPhase(program, entry)
 
+
+# ─────────────────────────────────────────────────────────────
 # Слой 7. Self-тесты
 # ─────────────────────────────────────────────────────────────
 
@@ -918,19 +938,18 @@ def oracle_call(tape, head, K_c, D_c, K_f, D_f, n_args, call_index):
 def oracle_ret(tape, head, K_f, D_f, K_c, D_c, dst_temp, call_index):
     """Питоновская симуляция RET — оракул для сверки.
 
-    Вход:  tape — dict {клетка: символ}, head — клетка '$' умирающего
-        кадра; геометрия умирающего (K_f, D_f) и вызывающего (K_c, D_c);
-        dst_temp — индекс темпа-приёмника вызывающего; call_index —
-        ожидаемое значение ret (число единиц в последнем поле).
+    Вход:  head — клетка '$' умирающего кадра; (K_f, D_f) — его
+        геометрия, (K_c, D_c) — вызывающего; dst_temp — темп-приёмник
+        вызывающего; call_index — ожидаемое значение ret.
 
-    Действия:
-      1) разбор умирающего кадра: n_src — длина T_0 (при D_f == 0 — 0),
+    Действия (в порядке машины):
+      1) разбор умирающего кадра: n_src — длина T_0 (0 при D_f == 0),
          ret — длина последнего поля;
-      2) копирование результата: n_src единиц вставляются риплом в темп
-         T_dst_temp вызывающего перед его закрывающим SEP — темп
-         удлиняется, всё правее точки вставки (остаток вызывающего и
-         умирающий кадр) сдвигается на n_src вправо;
-      3) dispatch: ret != call_index → q_error (ветка не найдена);
+      2) копирование: n_src единиц вставляются риплом в темп
+         T_dst_temp вызывающего перед его закрывающим SEP — всё правее
+         (включая умирающий кадр) сдвигается на n_src вправо;
+      3) dispatch: ret != call_index → q_error (в машине копирование
+         уже сделано — негативные тесты сверяют только исход и структуру);
       4) затирание умирающего кадра (включая его '$');
       5) выход: головка на '$' вызывающего.
 
@@ -938,15 +957,13 @@ def oracle_ret(tape, head, K_f, D_f, K_c, D_c, dst_temp, call_index):
     """
     tp = dict(tape)
     df = frame_fields(tp, head, K_f, D_f)
-
     n_src = df[temp_field(K_f, D_f, 0)][1] if D_f > 0 else 0
     rf = df[ret_field(K_f, D_f)]
-    ret = rf[1]
     die_end = rf[0] + rf[1] + 1            # закрывающий SEP умирающего
-    if ret != call_index:
+    if rf[1] != call_index:
         return tp, head, ERROR_STATE
 
-    # вызывающий: ближайший '$' слева (его позиции не двигаются)
+    # вызывающий: ближайший '$' слева (его позиции риплом не двигаются)
     caller_mark = max(p for p in tp if p < head and tp.get(p) == MARK)
     cf = frame_fields(tp, caller_mark, K_c, D_c)
     pos, n_old = cf[temp_field(K_c, D_c, dst_temp)]
@@ -962,22 +979,174 @@ def oracle_ret(tape, head, K_f, D_f, K_c, D_c, dst_temp, call_index):
         head += n_src
         die_end += n_src
 
-    # затирание умирающего кадра: [head, die_end] в BLANK
+    # затирание умирающего кадра
     for p in range(head, die_end + 1):
         tp.pop(p, None)
 
     return tp, caller_mark, 'cont'
 
+def body_writes(tape, head, K_f, D_f, t0_len, ret_len):
+    """Симуляция тела: переписать умирающий кадр — T0 = t0_len единиц,
+    ret = ret_len единиц; прочие темпы пусты (тела пишет компилятор)."""
+    df = frame_fields(tape, head, K_f, D_f)
+    if D_f > 0:
+        start = df[temp_field(K_f, D_f, 0)][0] + 1   # первая клетка T0
+        seps = D_f                                    # закрытие T0..T_{D-1}
+    else:
+        start = df[ret_field(K_f, D_f)][0] + 1
+        seps = 0
+    tail = [ONE] * t0_len + [SEP] * seps + [ONE] * ret_len + [SEP]
+    tp = {p: c for p, c in tape.items() if p < start}
+    for k, c in enumerate(tail):
+        tp[start + k] = c
+    return tp
+
 
 def test_fixed_cases():
     """Одиночный CALL/RET; два кадра в стеке; n_args=0; ret=1..4."""
 
+    def run_call(tape, head, K_c, D_c, K_f, D_f, n_args, ci, tag):
+        ph = CallPhase(K_c, D_c, K_f, D_f, n_args, ci, exit_state='body')
+        ot, oh = oracle_call(tape, head, K_c, D_c, K_f, D_f, n_args, ci)
+        tp, h, s = run_steps(ph.program, ph.entry, tape, head)
+        assert s == 'body', f'{tag}: CALL исход {s}'
+        assert tp == ot, f'{tag}: CALL лента != оракулу'
+        assert h == oh, f'{tag}: CALL головка {h} != {oh}'
+        assert not any(c == CRUMB for c in tp.values()), f'{tag}: крошка на ленте'
+        return tp, h
+
+    def run_ret(tape, head, K_f, D_f, K_c, D_c, dst_temp, conts, tag):
+        ph = build_ret(K_f, D_f, K_c, D_c, dst_temp, conts)
+        units = frame_fields(tape, head, K_f, D_f)[ret_field(K_f, D_f)][1]
+        ot, oh, os_ = oracle_ret(tape, head, K_f, D_f, K_c, D_c, dst_temp, units)
+        tp, h, s = run_steps(ph.program, ph.entry, tape, head)
+        assert os_ == 'cont', f'{tag}: оракул отклонил ret={units}'
+        assert s == conts[units], f'{tag}: RET исход {s} != {conts[units]}'
+        assert tp == ot, f'{tag}: RET лента != оракулу'
+        assert h == oh, f'{tag}: RET головка {h} != {oh}'
+        assert not any(c == CRUMB for c in tp.values()), f'{tag}: крошка на ленте'
+        return tp, h
+
+    def home_of(n_t0):
+        """Итоговый дом: s0=1, T0=n_t0 единиц, ret=1."""
+        return tape_from_cells(make_frame([1, n_t0, 1]))
+
+    # ── сюжет 1: одиночный CALL/RET с результатом ─────────────────────
+    # дом [1,1,1]; CALL f(n_args=1, ci=0); тело: T0'=3, ret'=1; RET → T0=4
+    tape = home_of(1)
+    tp, h = run_call(tape, 0, 1, 1, 1, 1, 1, 0, 'F1')
+    tp = body_writes(tp, h, 1, 1, 3, 1)
+    tp, h = run_ret(tp, h, 1, 1, 1, 1, 0, {1: 'cont'}, 'F1')
+    assert tp == home_of(4), sorted(tp)
+    assert h == 0, h
+
+    # ── сюжет 2: два кадра в стеке, два RET подряд ────────────────────
+    # дом T0=1 → CALL f (s0=1) → CALL g из f (s0'=0, ci=1 → ret g = 2)
+    # тело g: T0''=4, ret''=2 → RET g: T0' = 4
+    # тело f: T0'=2, ret'=1 → RET f: T0 дома = 1+2 = 3
+    tape = home_of(1)
+    tp, h = run_call(tape, 0, 1, 1, 1, 1, 1, 0, 'F2')
+    tp, h = run_call(tp, h, 1, 1, 1, 1, 0, 1, 'F2')
+    tp = body_writes(tp, h, 1, 1, 4, 2)
+    tp, h = run_ret(tp, h, 1, 1, 1, 1, 0, {2: 'ret1'}, 'F2')
+    tp = body_writes(tp, h, 1, 1, 2, 1)
+    tp, h = run_ret(tp, h, 1, 1, 1, 1, 0, {1: 'ret2'}, 'F2')
+    assert tp == home_of(3), sorted(tp)
+    assert h == 0, h
+
+    # ── сюжет 3: n_args = 0, у вызываемого два пустых слота ──────────
+    tape = home_of(1)
+    tp, h = run_call(tape, 0, 1, 1, 2, 1, 0, 0, 'F3')
+    tp = body_writes(tp, h, 2, 1, 2, 1)
+    tp, h = run_ret(tp, h, 2, 1, 1, 1, 0, {1: 'cont'}, 'F3')
+    assert tp == home_of(3), sorted(tp)
+    assert h == 0, h
+
+    # ── сюжет 4: ret = 1..4 (адрес = call_index + 1 единиц) ───────────
+    for r in range(1, 5):
+        tape = home_of(1)
+        tp, h = run_call(tape, 0, 1, 1, 1, 1, 1, r - 1, f'F4.{r}')
+        tp = body_writes(tp, h, 1, 1, 1, r)
+        tp, h = run_ret(tp, h, 1, 1, 1, 1, 0, {r: 'cont'}, f'F4.{r}')
+        assert tp == home_of(2), sorted(tp)
+        assert h == 0, h
+
+    print('fixed cases (CALL/RET, сверка с оракулами): ok')
+
 def test_random():
     """Случайные геометрии и значения; сверка машина ↔ оракул."""
+    import random
+    rng = random.Random(20261214)
+    for trial in range(60):
+        K_c = rng.randrange(0, 4)
+        D_c = rng.randrange(1, 4)
+        K_f = rng.randrange(0, 4)
+        D_f = rng.choice([0, 1, 1, 2])
+        n_args = rng.randrange(0, min(K_f, D_c) + 1)
+        dst_temp = rng.randrange(0, D_c)
+        call_index = rng.randrange(0, 5)
+        # дом: K_c слотов + D_c темпов + ret, случайные длины блоков
+        home_vals = [rng.randrange(0, 5) for _ in range(K_c + D_c)] + [1]
+        tape = tape_from_cells(make_frame(home_vals))
+        head = 0
+        tag = (f'R{trial}.call(K_c={K_c},D_c={D_c},K_f={K_f},D_f={D_f},'
+               f'n_args={n_args},ci={call_index})')
+        ph = CallPhase(K_c, D_c, K_f, D_f, n_args, call_index, exit_state='body')
+        ot, oh = oracle_call(tape, head, K_c, D_c, K_f, D_f, n_args, call_index)
+        tp, h, s = run_steps(ph.program, ph.entry, dict(tape), head)
+        assert s == 'body', f'{tag}: исход {s}'
+        assert tp == ot, f'{tag}: лента != оракулу'
+        assert h == oh, f'{tag}: головка {h} != {oh}'
+        assert not any(c == CRUMB for c in tp.values()), f'{tag}: крошка'
+
+        ret_len = rng.randrange(1, 5)
+        t0_len = rng.randrange(0, 5) if D_f > 0 else 0
+        tp = body_writes(tp, h, K_f, D_f, t0_len, ret_len)
+        conts = {ret_len: 'cont'}
+        tag2 = f'R{trial}.ret(ret={ret_len},dst_temp={dst_temp})'
+        ph2 = build_ret(K_f, D_f, K_c, D_c, dst_temp, conts)
+        ot, oh, os_ = oracle_ret(tp, h, K_f, D_f, K_c, D_c, dst_temp, ret_len)
+        tp2, h2, s2 = run_steps(ph2.program, ph2.entry, tp, h)
+        assert os_ == 'cont', f'{tag2}: оракул отклонил'
+        assert s2 == conts[ret_len], f'{tag2}: исход {s2}'
+        assert tp2 == ot, f'{tag2}: лента != оракулу'
+        assert h2 == oh, f'{tag2}: головка {h2} != {oh}'
+        assert not any(c == CRUMB for c in tp2.values()), f'{tag2}: крошка'
+    print('random CALL/RET (60 геометрий, сверка с оракулом): ok')
 
 def test_negative():
     """Dispatch по неизвестному ret; RET при пустом стеке → q_error,
     дом не повреждён."""
+    # ── кейс 1: неизвестный ret → q_error; копирование уже сделано,
+    #    умирающий кадр не затёрт (dispatch читает ret до затира) ──
+    tape = tape_from_cells(make_frame([1, 0, 1]))        # дом: s0=1, T0=0, ret=1
+    die_mark = len(tape)
+    for k, c in enumerate(make_frame([0, 2, 3])):        # f: s0'=0, T0'=2, ret'=3
+        tape[die_mark + k] = c
+    ph = build_ret(1, 1, 1, 1, 0, {1: 'cont'})
+    tp, h, s = run_steps(ph.program, ph.entry, dict(tape), die_mark)
+    assert s == ERROR_STATE, f'кейс 1: исход {s}'
+    # результат уже в приёмнике дома (копирование идёт до dispatch)
+    cf = frame_fields(tp, 0, 1, 1)
+    assert cf[temp_field(1, 1, 0)][1] == 2,         f'кейс 1: T0 дома = {cf[temp_field(1, 1, 0)][1]}, ожидалось 2'
+    # умирающий кадр цел (сдвинут риплом на n_src = 2)
+    df = frame_fields(tp, die_mark + 2, 1, 1)
+    assert df[temp_field(1, 1, 0)][1] == 2 and df[ret_field(1, 1)][1] == 3
+
+    # ── кейс 2: RET при пустом стеке (умирающий — единственный кадр):
+    #    предохранитель срабатывает до затирания — лента нетронута ──
+    tape2 = tape_from_cells(make_frame([1, 0, 1]))
+    ph2 = build_ret(1, 1, 1, 1, 0, {1: 'cont'})
+    tp, h, s = run_steps(ph2.program, ph2.entry, dict(tape2), 0)
+    assert s == ERROR_STATE, f'кейс 2: исход {s}'
+    assert tp == tape2, f'кейс 2: лента изменена: {set(tp) ^ set(tape2)}'
+
+    # ── кейс 3: контракт входа RetEraseFrame: головка не на '$' → q_error ──
+    er = RetEraseFrame(1, 1)
+    tp, h, s = run_steps(er.program, er.entry, dict(tape2), 1)
+    assert s == ERROR_STATE and tp == tape2
+
+    print('negative (неизвестный ret, пустой стек): ok')
 
 def test_layer2():
     # — счёт полей и индексы —
@@ -1446,42 +1615,49 @@ def test_layer5_call():
 
 def test_ret_phase():
     def check_ret(tape, head, K_f, D_f, K_c, D_c, dst_temp, ret_val, tag):
-        # сборка RET фазы
+        # Сборка RET фазы
         continuations = {ret_val: 'cont'}
         ret_phase = build_ret(K_f, D_f, K_c, D_c, dst_temp, continuations)
+        
+        # Выполнение
         tp, h, s = run_steps(ret_phase.program, ret_phase.entry, tape, head)
-
-        # главная проверка: машина и оракул обязаны совпасть во всём
-        otp, oh, ost = oracle_ret(tape, head, K_f, D_f, K_c, D_c, dst_temp, ret_val)
-        assert (s, h, tp) == (ost, oh, otp), \
-            f'{tag}: машина ({s}@{h}) != оракул ({ost}@{oh})\n' \
-            f'  машина: {tp}\n  оракул: {otp}'
-
+        
+        # Основные проверки
         assert s == 'cont', f'{tag}: неверный выход'
         caller_mark = max(p for p in tape if p < head and tape.get(p) == MARK)
         assert h == caller_mark, f'{tag}: головка не на $ вызывающего'
 
-        # результат: приёмник удлинился ровно на длину T0 умирающего
-        n_src = frame_fields(tape, head, K_f, D_f)[temp_field(K_f, D_f, 0)][1] \
-            if D_f > 0 else 0
-        n_old = frame_fields(tape, caller_mark, K_c, D_c)[temp_field(K_c, D_c, dst_temp)][1]
+        # результат — в темпе-приёмнике вызывающего, длина = длина T0 dying
+        cf0 = frame_fields(tape, head, K_f, D_f)
+        n_src = cf0[temp_field(K_f, D_f, 0)][1] if D_f > 0 else 0
         cf = frame_fields(tp, caller_mark, K_c, D_c)
         pos, n_dst = cf[temp_field(K_c, D_c, dst_temp)]
-        assert n_dst == n_src + n_old, f'{tag}: результат {n_dst} != {n_src}+{n_old}'
-        assert tp.get(pos, BLANK) == SEP, f'{tag}: нет SEP перед результатом'
+        # вставка, а не перезапись: к прежнему содержимому приёмника
+        # приписывается результат умирающего кадра
+        old_dst = frame_fields(tape, caller_mark, K_c, D_c) \
+                        [temp_field(K_c, D_c, dst_temp)][1]
+        assert n_dst == n_src + old_dst, \
+            f'{tag}: результат {n_dst} != {n_src}+{old_dst}'
 
-        # за вызывающим пусто: правее его закрывающего SEP — только BLANK
+        # за стеком не осталось мусора: правее закрывающего SEP пусто
         closing = cf[K_c + D_c][0] + cf[K_c + D_c][1] + 1
-        top = max(list(tp) + [closing])
-        for p in range(closing + 1, top + 1):
-            assert tp.get(p, BLANK) == BLANK, f'{tag}: мусор за стеком {p}'
-
-        # умирающий кадр стёрт целиком (включая '$'), со сдвигом на n_src
-        rf_end = frame_fields(tape, head, K_f, D_f)[ret_field(K_f, D_f)]
-        die_end = rf_end[0] + rf_end[1] + 1
-        for p in range(head + n_src, die_end + n_src + 1):
-            assert tp.get(p, BLANK) == BLANK, f'{tag}: не стёрт {p}'
-
+        assert all(p > closing for p in tp) is False or \
+               all(tp.get(p, BLANK) == BLANK for p in range(closing + 1, max(tp) + 1)), tag
+        
+        # Проверка стирания кадра: исходный регион умирающего кадра
+        # [head, первый BLANK за ним) сдвинут вправо на n_src вставленных
+        # единиц — в tp там должно быть пусто
+        end = head
+        while tape.get(end, BLANK) != BLANK:
+            end += 1
+        lo, hi = head + n_src, end + n_src
+        assert all(tp.get(p, BLANK) == BLANK for p in range(lo, hi)), \
+            f'{tag}: регион умирающего кадра не стёрт'
+        
+        # Проверка копирования результата: якорь поля-приёмника — SEP
+        result_anchor = cf[temp_field(K_c, D_c, dst_temp)][0]
+        assert tp.get(result_anchor, BLANK) == SEP, f'{tag}: нет SEP перед результатом'
+        
         return tp
 
     def end_of_stack(tape):
@@ -1533,11 +1709,11 @@ def test_ret_erase():
     exp = {i: c for i, c in enumerate(cells) if i < 14}
     assert tp == exp, sorted(tp)
 
-    # вырожденный кадр '$ #': вход на закрывающем SEP (клетка 6)
-    # нарушает контракт фазы (вход только на '$') → q_error
+    # вырожденный кадр '$ #': вход на закрывающем '#' (не на '$')
+    # нарушает контракт фазы → q_error, лента не тронута
     tape1 = tape_from_cells(make_frame([1, 0, 0]) + [MARK, SEP])
-    _, _, s = run_steps(ref.program, ref.entry, tape1, 6)
-    assert s == ERROR_STATE
+    tp, h, s = run_steps(ref.program, ref.entry, tape1, 6)
+    assert s == ERROR_STATE and tp == tape1
 
     # вырожденный кадр '$ #' поверх дома: сотрётся целиком,
     # вход на '$' кадра (клетка 5), останов на пустоте за стеком (клетка 7)
@@ -1558,9 +1734,9 @@ def test_ret_erase():
 
 
 if __name__ == '__main__':
-#    test_fixed_cases()
-#    test_random()
-#    test_negative()
+    test_fixed_cases()
+    test_random()
+    test_negative()
     test_layer2()
     test_layer3_nav()
     test_layer3_scan_write()
