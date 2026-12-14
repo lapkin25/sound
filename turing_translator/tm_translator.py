@@ -218,17 +218,17 @@ def interp(prog, args):
                            'pc': 0, 'ret': pc, 'dst': dst})
         elif kind == 'RET':
             v = expr_val(fr, op[1]) if op[1] is not None else None
-            frames.pop()
+            returning = frames.pop()          # кадр несёт dst и ret вызова
             if not frames:
-                slots = list(args[:K_m]) + [0] * max(0, K_m - len(args))
+                slots = fr['slots']       # итоговые слоты main (мутированные)
                 if v is not None:
                     slots[0] = v          # main-RET: результат — в s0
                 return slots, v
             caller = frames[-1]
-            if v is not None and caller['dst'] is not None:
-                n = len(prog[caller['fn']][caller['ret']][2])
+            if v is not None and returning['dst'] is not None:
+                n = len(prog[caller['fn']][returning['ret']][2])
                 caller['temps'][n] = v                 # копия T0 → T_n
-                set_field(caller, dst, caller['temps'][n])
+                set_field(caller, returning['dst'], caller['temps'][n])
         else:
             raise RuntimeError(op)
 
@@ -468,16 +468,18 @@ def build_multisite_ret(prog, entry, K_f, D_f, sites):
         prog[(after, BLANK)] = (walk, None, -1)
         for s in (BLANK, SEP, ONE, DEAD):
             prog[(walk, s)] = (walk, None, -1)
-        if site['dst'] is not None and \
-                site['dst'] != temp_field(K_c, D_c, n):
-            recv = new_state('mr_recv')
-            prog[(walk, MARK)] = (recv, None, 0)
-            p, e2 = erase_field_content(recv, K_c, D_c, site['dst'])
-            prog.update(p)
-            p, e3 = copy_field_to_field(e2, K_c, D_c,
-                                        temp_field(K_c, D_c, n), site['dst'])
-            prog.update(p)
-            link(prog, e3, site['cont'])
+        if site['dst'] is not None:                    # приёмник только у value-сайта
+            t_n = temp_field(K_c, D_c, n)
+            if site['dst'] != t_n:
+                recv = new_state('mr_recv')
+                prog[(walk, MARK)] = (recv, None, 0)
+                p, e2 = erase_field_content(recv, K_c, D_c, site['dst'])
+                prog.update(p)
+                p, e3 = copy_field_to_field(e2, K_c, D_c, t_n, site['dst'])
+                prog.update(p)
+                link(prog, e3, site['cont'])
+            else:
+                prog[(walk, MARK)] = (site['cont'], None, 0)
         else:
             prog[(walk, MARK)] = (site['cont'], None, 0)
 
@@ -571,11 +573,11 @@ def tape_to_dict(s):
 def flatten_init(nested):
     """InitPhase.program: {st: {sym: (write, move, next)}} →
     {(st, sym): (next, write, move)}."""
-    MV = {'L': -1, 'S': 0, 'R': +1}
+    SHIFT = {'R': 1, 'L': -1, 'S': 0}
     flat = {}
     for st, row in nested.items():
         for sym, (w, mv, nx) in row.items():
-            flat[(st, sym)] = (nx, w, MV[mv] if isinstance(mv, str) else mv)
+            flat[(st, sym)] = (nx, w, SHIFT.get(mv, mv))
     return flat
 
 
