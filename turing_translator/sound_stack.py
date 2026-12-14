@@ -921,7 +921,58 @@ def oracle_call(tape, head, K_c, D_c, K_f, D_f, n_args, call_index):
 
 
 def oracle_ret(tape, head, K_f, D_f, K_c, D_c, dst_temp, call_index):
-    """Питоновская симуляция RET — оракул для сверки."""
+    """Питоновская симуляция RET — оракул для сверки.
+
+    Вход:  tape — dict {клетка: символ}, head — клетка '$' умирающего
+        кадра; геометрия умирающего (K_f, D_f) и вызывающего (K_c, D_c);
+        dst_temp — индекс темпа-приёмника вызывающего; call_index —
+        ожидаемое значение ret (число единиц в последнем поле).
+
+    Действия:
+      1) разбор умирающего кадра: n_src — длина T_0 (при D_f == 0 — 0),
+         ret — длина последнего поля;
+      2) копирование результата: n_src единиц вставляются риплом в темп
+         T_dst_temp вызывающего перед его закрывающим SEP — темп
+         удлиняется, всё правее точки вставки (остаток вызывающего и
+         умирающий кадр) сдвигается на n_src вправо;
+      3) dispatch: ret != call_index → q_error (ветка не найдена);
+      4) затирание умирающего кадра (включая его '$');
+      5) выход: головка на '$' вызывающего.
+
+    → (новая лента, клетка '$' вызывающего, 'cont' | 'q_error').
+    """
+    tp = dict(tape)
+    df = frame_fields(tp, head, K_f, D_f)
+
+    n_src = df[temp_field(K_f, D_f, 0)][1] if D_f > 0 else 0
+    rf = df[ret_field(K_f, D_f)]
+    ret = rf[1]
+    die_end = rf[0] + rf[1] + 1            # закрывающий SEP умирающего
+    if ret != call_index:
+        return tp, head, ERROR_STATE
+
+    # вызывающий: ближайший '$' слева (его позиции не двигаются)
+    caller_mark = max(p for p in tp if p < head and tp.get(p) == MARK)
+    cf = frame_fields(tp, caller_mark, K_c, D_c)
+    pos, n_old = cf[temp_field(K_c, D_c, dst_temp)]
+    closing = pos + 1 + n_old              # закрывающий SEP приёмника
+
+    if n_src:
+        # рипл: клетки правее закрывающего SEP сдвигаются на n_src,
+        # вставленные единицы встают на [closing, closing + n_src)
+        for p in sorted((p for p in tp if p >= closing), reverse=True):
+            tp[p + n_src] = tp.pop(p)
+        for k in range(n_src):
+            tp[closing + k] = ONE
+        head += n_src
+        die_end += n_src
+
+    # затирание умирающего кадра: [head, die_end] в BLANK
+    for p in range(head, die_end + 1):
+        tp.pop(p, None)
+
+    return tp, caller_mark, 'cont'
+
 
 def test_fixed_cases():
     """Одиночный CALL/RET; два кадра в стеке; n_args=0; ret=1..4."""
