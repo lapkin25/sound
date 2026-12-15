@@ -1,0 +1,103 @@
+{
+  "format": "sound-v0.3",
+  "K": 1,
+  "main": "main",
+  "HALT_MARK": 15,
+  "functions": [
+    {
+      "name": "main",
+      "arity": 1,
+      "entry": 0,
+      "end": 5,
+      "D": 2,
+      "spill": [
+        0
+      ],
+      "vars": {},
+      "one": null
+    },
+    {
+      "name": "pred",
+      "arity": 1,
+      "entry": 5,
+      "end": 15,
+      "D": 3,
+      "spill": [
+        0
+      ],
+      "vars": {},
+      "one": null
+    }
+  ],
+  "code": [
+    {
+      "op": "COPY",
+      "a": 1,
+      "b": 0
+    },
+    {
+      "op": "COPY",
+      "a": 2,
+      "b": 1
+    },
+    {
+      "op": "COPY",
+      "a": 0,
+      "b": 2
+    },
+    {
+      "op": "CALL",
+      "f": "pred",
+      "n": 1
+    },
+    {
+      "op": "RET"
+    },
+    {
+      "op": "COPY",
+      "a": 1,
+      "b": 0
+    },
+    {
+      "op": "COPY",
+      "a": 2,
+      "b": 1
+    },
+    {
+      "op": "JZ",
+      "a": 2,
+      "to": 13
+    },
+    {
+      "op": "COPY",
+      "a": 2,
+      "b": 1
+    },
+    {
+      "op": "SET",
+      "a": 3,
+      "m": 1
+    },
+    {
+      "op": "COPY",
+      "a": 0,
+      "b": 2
+    },
+    {
+      "op": "SUB",
+      "a": 0,
+      "b": 3
+    },
+    {
+      "op": "RET"
+    },
+    {
+      "op": "SET",
+      "a": 0,
+      "m": 0
+    },
+    {
+      "op": "RET"
+    }
+  ]
+}
