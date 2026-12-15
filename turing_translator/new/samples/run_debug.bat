@@ -1,0 +1,1 @@
+python ../tm_debug.py gcd.pr 12,16

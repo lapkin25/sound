@@ -1,0 +1,39 @@
+fn minus(a, b) {
+    ifz b {
+        return a
+    }
+    return minus(pred(a), pred(b))
+}
+
+
+fn mul(a, b) {
+    ifz a {
+        return 0
+    }
+    return b + mul(pred(a), b)
+}
+
+fn quot(a, b, c, q) {
+    ifz c {
+        return quot(a, b, b, q + 1)
+    }
+    ifz a {
+        return q
+    }
+    return quot(pred(a), b, pred(c), q)
+}
+
+fn mod(a, b) {
+    return minus(a, mul(b, quot(a, b, b, 0)))
+}
+
+fn gcd(a, b) {
+    ifz b {
+        return a
+    }
+    return gcd(b, mod(a, b))
+}
+
+fn main(a, b) {
+    return gcd(a, b)
+}
