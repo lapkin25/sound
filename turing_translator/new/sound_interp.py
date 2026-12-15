@@ -49,8 +49,9 @@ def check(prog):
         raise SIError("конец последнего среза != len(code)")
     if "main" not in fnmap:
         raise SIError("нет main")
-    if fnmap["main"]["entry"] != 0:
-        raise SIError("main не первый срез")
+    # Позиция среза main в списке functions семантически пуста: точка входа
+    # берётся из fnmap["main"]["entry"], а фронтенд кладёт срезы в порядке
+    # объявления исходника (main может быть не первым).
     for f in fns:
         s, e, nm = f["entry"], f["end"], f["name"]
         # достижимость всех оп среза и терминальность путей на RET
