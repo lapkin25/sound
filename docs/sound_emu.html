@@ -1,0 +1,1079 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Эмулятор sound-машины (sound-v0.3)</title>
+<style>
+  body { font-family: "Segoe UI", Arial, sans-serif; background:#14161a; color:#d8dee9; margin:16px; }
+  h1 { font-size:20px; color:#8fd3ff; margin:4px 0 10px; }
+  h2 { font-size:14px; color:#8fd3ff; margin:14px 0 6px; }
+  textarea { width:100%; box-sizing:border-box; background:#0d0f12; color:#cfe3f5; border:1px solid #333;
+             font-family:Consolas,monospace; font-size:12px; height:120px; }
+  button { background:#2a6f97; color:#fff; border:0; border-radius:4px; padding:6px 14px; margin:2px 4px 2px 0; cursor:pointer; font-size:13px;}
+  button:hover { background:#3a86b5; }
+  button.warn { background:#8a4a2a; }
+  input[type=text] { background:#0d0f12; color:#cfe3f5; border:1px solid #333; padding:4px 8px; width:120px; font-family:Consolas,monospace;}
+  input[type=range] { vertical-align:middle; }
+  .panel { background:#1b1e24; border:1px solid #2c313a; border-radius:6px; padding:10px 12px; margin-bottom:12px; }
+  .row { margin:4px 0; }
+  table.slots { border-collapse:collapse; font-family:Consolas,monospace; font-size:12px; }
+  table.slots td, table.slots th { border:1px solid #333; padding:2px 7px; text-align:center; }
+  table.slots th { background:#22262e; color:#9fb6c9; font-weight:normal;}
+  td.glob { background:#33281a; }
+  td.cur  { background:#1e3d2b; color:#b8f5c9; font-weight:bold; }
+  td.zero { color:#6b7684; }
+  .code { font-family:Consolas,monospace; font-size:12px; line-height:1.45; }
+  .code .pc { background:#8a4a2a; color:#fff; border-radius:3px; padding:0 4px; }
+  .code .ret { color:#e0a458; }
+  .code .call { color:#7ec8e3; }
+  .code .jz { color:#c792ea; }
+  #result { font-size:16px; color:#a5e8b0; font-weight:bold; }
+  #err { color:#f5a0a0; }
+  .small { font-size:11px; color:#8a94a3; }
+  .cols { display:flex; gap:14px; flex-wrap:wrap; align-items:flex-start;}
+  .col { flex:1 1 320px; min-width:300px; }
+  #stackview { font-family:Consolas,monospace; font-size:12px; }
+</style>
+</head>
+<body>
+<h1>Эмулятор sound-машины — sound-v0.3</h1>
+
+<div class="panel">
+  <h2>Программа (JSON sound-v0.3)</h2>
+  <textarea id="src"></textarea>
+  <div class="row">
+    <button onclick="loadExample()">Пример: gcd (вариант Б)</button>
+    <input type="file" id="filepick" accept=".json,.txt" style="display:none">
+    <button onclick="document.getElementById('filepick').click()">Загрузить файл…</button>
+    <span class="small" id="loadinfo"></span>
+  </div>
+  <div class="row">
+    Аргументы main: <input type="text" id="args" value="12,16">
+    <button onclick="resetMachine()">Сброс</button>
+    <button onclick="doStep()">Шаг</button>
+    <button onclick="doSteps100()">100 шагов</button>
+    <button onclick="toggleRun()" id="runbtn">Запустить</button>
+    <label class="small">скорость <input type="range" id="speed" min="1" max="60" value="20"></label>
+    <span id="err"></span>
+  </div>
+</div>
+
+<div class="cols">
+  <div class="col panel">
+    <h2>Состояние</h2>
+    <div class="row">PC = <b id="pc">—</b> &nbsp; шагов: <b id="steps">0</b> &nbsp; глубина стека: <b id="depth">0</b></div>
+    <div class="row">Инструкция: <span class="code" id="curins">—</span></div>
+    <div class="row">Результат (слот 0 при останове): <span id="result">—</span></div>
+    <h2>Слоты</h2>
+    <div class="small">жёлтые — общие spill-слоты 0..K-1; зелёные — текущий кадр (база <span id="baseinfo"></span>); серые — нули</div>
+    <div id="slotstable"></div>
+    <h2>Стек кадров</h2>
+    <div id="stackview" class="small">пусто</div>
+  </div>
+
+  <div class="col panel">
+    <h2>Код</h2>
+    <div class="small" id="fmap"></div>
+    <div class="code" id="codelist" style="max-height:420px; overflow-y:auto;"></div>
+  </div>
+</div>
+
+<div class="panel">
+  <h2>Семантика (как проверено симуляцией)</h2>
+  <div class="small">
+    COPY a,b,c: слот[a] = слот[b] &nbsp;·&nbsp; SET a,m: слот[a] = m &nbsp;·&nbsp; SUB a,b,c: слот[a] = monus(слот[b], слот[c]) &nbsp;·&nbsp; ADD a,b,c: слот[a] = слот[b]+слот[c]<br>
+    JZ a,to: если слот[a]=0 → pc=to &nbsp;·&nbsp; CALL f,n: сохранить кадр (слоты 9..9+D-1) и адрес возврата, pc=entry(f), новый кадр нулевой; аргументы передаются через spill-слоты 0..n-1 &nbsp;·&nbsp; RET: восстановить кадр и вернуться; при пустом стеке pc=HALT_MARK, стоп.<br>
+    База кадра = 2K+1 (при K=4 это 9) — гипотеза, согласованная с вашим артефактом (все функции пишут в слоты начиная с 9).
+  </div>
+</div>
+
+<script>
+const EXAMPLE_JSON = {
+ "format": "sound-v0.3",
+ "K": 4,
+ "main": "main",
+ "HALT_MARK": 132,
+ "functions": [
+  {
+   "name": "minus",
+   "arity": 2,
+   "entry": 0,
+   "end": 19,
+   "D": 11,
+   "spill": [
+    0,
+    1
+   ],
+   "vars": {},
+   "one": 2
+  },
+  {
+   "name": "mul",
+   "arity": 2,
+   "entry": 19,
+   "end": 40,
+   "D": 12,
+   "spill": [
+    0,
+    1
+   ],
+   "vars": {},
+   "one": 2
+  },
+  {
+   "name": "quot",
+   "arity": 4,
+   "entry": 40,
+   "end": 82,
+   "D": 16,
+   "spill": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "vars": {},
+   "one": 4
+  },
+  {
+   "name": "mod",
+   "arity": 2,
+   "entry": 82,
+   "end": 104,
+   "D": 15,
+   "spill": [
+    0,
+    1
+   ],
+   "vars": {},
+   "one": null
+  },
+  {
+   "name": "gcd",
+   "arity": 2,
+   "entry": 104,
+   "end": 124,
+   "D": 12,
+   "spill": [
+    0,
+    1
+   ],
+   "vars": {},
+   "one": 2
+  },
+  {
+   "name": "main",
+   "arity": 2,
+   "entry": 124,
+   "end": 132,
+   "D": 9,
+   "spill": [
+    0,
+    1
+   ],
+   "vars": {},
+   "one": null
+  }
+ ],
+ "code": [
+  {
+   "op": "COPY",
+   "a": 9,
+   "b": 0,
+   "c": 9
+  },
+  {
+   "op": "COPY",
+   "a": 10,
+   "b": 1,
+   "c": 10
+  },
+  {
+   "op": "SET",
+   "a": 11,
+   "m": 1
+  },
+  {
+   "op": "COPY",
+   "a": 12,
+   "b": 10,
+   "c": 12
+  },
+  {
+   "op": "COPY",
+   "a": 13,
+   "b": 11,
+   "c": 13
+  },
+  {
+   "op": "SUB",
+   "a": 13,
+   "b": 13,
+   "c": 12
+  },
+  {
+   "op": "JZ",
+   "a": 13,
+   "to": 9
+  },
+  {
+   "op": "COPY",
+   "a": 0,
+   "b": 9,
+   "c": 0
+  },
+  {
+   "op": "RET"
+  },
+  {
+   "op": "COPY",
+   "a": 13,
+   "b": 9,
+   "c": 13
+  },
+  {
+   "op": "COPY",
+   "a": 12,
+   "b": 13,
+   "c": 12
+  },
+  {
+   "op": "SUB",
+   "a": 12,
+   "b": 12,
+   "c": 11
+  },
+  {
+   "op": "COPY",
+   "a": 14,
+   "b": 10,
+   "c": 14
+  },
+  {
+   "op": "COPY",
+   "a": 13,
+   "b": 14,
+   "c": 13
+  },
+  {
+   "op": "SUB",
+   "a": 13,
+   "b": 13,
+   "c": 11
+  },
+  {
+   "op": "COPY",
+   "a": 0,
+   "b": 12,
+   "c": 0
+  },
+  {
+   "op": "COPY",
+   "a": 1,
+   "b": 13,
+   "c": 1
+  },
+  {
+   "op": "CALL",
+   "f": "minus",
+   "n": 2
+  },
+  {
+   "op": "RET"
+  },
+  {
+   "op": "COPY",
+   "a": 9,
+   "b": 0,
+   "c": 9
+  },
+  {
+   "op": "COPY",
+   "a": 10,
+   "b": 1,
+   "c": 10
+  },
+  {
+   "op": "SET",
+   "a": 11,
+   "m": 1
+  },
+  {
+   "op": "COPY",
+   "a": 12,
+   "b": 9,
+   "c": 12
+  },
+  {
+   "op": "COPY",
+   "a": 13,
+   "b": 11,
+   "c": 13
+  },
+  {
+   "op": "SUB",
+   "a": 13,
+   "b": 13,
+   "c": 12
+  },
+  {
+   "op": "JZ",
+   "a": 13,
+   "to": 28
+  },
+  {
+   "op": "SET",
+   "a": 0,
+   "m": 0
+  },
+  {
+   "op": "RET"
+  },
+  {
+   "op": "COPY",
+   "a": 12,
+   "b": 10,
+   "c": 12
+  },
+  {
+   "op": "COPY",
+   "a": 15,
+   "b": 9,
+   "c": 15
+  },
+  {
+   "op": "COPY",
+   "a": 14,
+   "b": 15,
+   "c": 14
+  },
+  {
+   "op": "SUB",
+   "a": 14,
+   "b": 14,
+   "c": 11
+  },
+  {
+   "op": "COPY",
+   "a": 15,
+   "b": 10,
+   "c": 15
+  },
+  {
+   "op": "COPY",
+   "a": 0,
+   "b": 14,
+   "c": 0
+  },
+  {
+   "op": "COPY",
+   "a": 1,
+   "b": 15,
+   "c": 1
+  },
+  {
+   "op": "CALL",
+   "f": "mul",
+   "n": 2
+  },
+  {
+   "op": "COPY",
+   "a": 13,
+   "b": 0,
+   "c": 13
+  },
+  {
+   "op": "ADD",
+   "a": 12,
+   "b": 12,
+   "c": 13
+  },
+  {
+   "op": "COPY",
+   "a": 0,
+   "b": 12,
+   "c": 0
+  },
+  {
+   "op": "RET"
+  },
+  {
+   "op": "COPY",
+   "a": 9,
+   "b": 0,
+   "c": 9
+  },
+  {
+   "op": "COPY",
+   "a": 10,
+   "b": 1,
+   "c": 10
+  },
+  {
+   "op": "COPY",
+   "a": 11,
+   "b": 2,
+   "c": 11
+  },
+  {
+   "op": "COPY",
+   "a": 12,
+   "b": 3,
+   "c": 12
+  },
+  {
+   "op": "SET",
+   "a": 13,
+   "m": 1
+  },
+  {
+   "op": "COPY",
+   "a": 14,
+   "b": 11,
+   "c": 14
+  },
+  {
+   "op": "COPY",
+   "a": 15,
+   "b": 13,
+   "c": 15
+  },
+  {
+   "op": "SUB",
+   "a": 15,
+   "b": 15,
+   "c": 14
+  },
+  {
+   "op": "JZ",
+   "a": 15,
+   "to": 62
+  },
+  {
+   "op": "COPY",
+   "a": 14,
+   "b": 9,
+   "c": 14
+  },
+  {
+   "op": "COPY",
+   "a": 15,
+   "b": 10,
+   "c": 15
+  },
+  {
+   "op": "COPY",
+   "a": 16,
+   "b": 10,
+   "c": 16
+  },
+  {
+   "op": "COPY",
+   "a": 18,
+   "b": 12,
+   "c": 18
+  },
+  {
+   "op": "SET",
+   "a": 19,
+   "m": 1
+  },
+  {
+   "op": "ADD",
+   "a": 18,
+   "b": 18,
+   "c": 19
+  },
+  {
+   "op": "COPY",
+   "a": 17,
+   "b": 18,
+   "c": 17
+  },
+  {
+   "op": "COPY",
+   "a": 0,
+   "b": 14,
+   "c": 0
+  },
+  {
+   "op": "COPY",
+   "a": 1,
+   "b": 15,
+   "c": 1
+  },
+  {
+   "op": "COPY",
+   "a": 2,
+   "b": 16,
+   "c": 2
+  },
+  {
+   "op": "COPY",
+   "a": 3,
+   "b": 17,
+   "c": 3
+  },
+  {
+   "op": "CALL",
+   "f": "quot",
+   "n": 4
+  },
+  {
+   "op": "RET"
+  },
+  {
+   "op": "COPY",
+   "a": 14,
+   "b": 9,
+   "c": 14
+  },
+  {
+   "op": "COPY",
+   "a": 15,
+   "b": 13,
+   "c": 15
+  },
+  {
+   "op": "SUB",
+   "a": 15,
+   "b": 15,
+   "c": 14
+  },
+  {
+   "op": "JZ",
+   "a": 15,
+   "to": 68
+  },
+  {
+   "op": "COPY",
+   "a": 0,
+   "b": 12,
+   "c": 0
+  },
+  {
+   "op": "RET"
+  },
+  {
+   "op": "COPY",
+   "a": 15,
+   "b": 9,
+   "c": 15
+  },
+  {
+   "op": "COPY",
+   "a": 14,
+   "b": 15,
+   "c": 14
+  },
+  {
+   "op": "SUB",
+   "a": 14,
+   "b": 14,
+   "c": 13
+  },
+  {
+   "op": "COPY",
+   "a": 15,
+   "b": 10,
+   "c": 15
+  },
+  {
+   "op": "COPY",
+   "a": 17,
+   "b": 11,
+   "c": 17
+  },
+  {
+   "op": "COPY",
+   "a": 16,
+   "b": 17,
+   "c": 16
+  },
+  {
+   "op": "SUB",
+   "a": 16,
+   "b": 16,
+   "c": 13
+  },
+  {
+   "op": "COPY",
+   "a": 17,
+   "b": 12,
+   "c": 17
+  },
+  {
+   "op": "COPY",
+   "a": 0,
+   "b": 14,
+   "c": 0
+  },
+  {
+   "op": "COPY",
+   "a": 1,
+   "b": 15,
+   "c": 1
+  },
+  {
+   "op": "COPY",
+   "a": 2,
+   "b": 16,
+   "c": 2
+  },
+  {
+   "op": "COPY",
+   "a": 3,
+   "b": 17,
+   "c": 3
+  },
+  {
+   "op": "CALL",
+   "f": "quot",
+   "n": 4
+  },
+  {
+   "op": "RET"
+  },
+  {
+   "op": "COPY",
+   "a": 9,
+   "b": 0,
+   "c": 9
+  },
+  {
+   "op": "COPY",
+   "a": 10,
+   "b": 1,
+   "c": 10
+  },
+  {
+   "op": "COPY",
+   "a": 11,
+   "b": 9,
+   "c": 11
+  },
+  {
+   "op": "COPY",
+   "a": 13,
+   "b": 10,
+   "c": 13
+  },
+  {
+   "op": "COPY",
+   "a": 15,
+   "b": 9,
+   "c": 15
+  },
+  {
+   "op": "COPY",
+   "a": 16,
+   "b": 10,
+   "c": 16
+  },
+  {
+   "op": "COPY",
+   "a": 17,
+   "b": 10,
+   "c": 17
+  },
+  {
+   "op": "SET",
+   "a": 18,
+   "m": 0
+  },
+  {
+   "op": "COPY",
+   "a": 0,
+   "b": 15,
+   "c": 0
+  },
+  {
+   "op": "COPY",
+   "a": 1,
+   "b": 16,
+   "c": 1
+  },
+  {
+   "op": "COPY",
+   "a": 2,
+   "b": 17,
+   "c": 2
+  },
+  {
+   "op": "COPY",
+   "a": 3,
+   "b": 18,
+   "c": 3
+  },
+  {
+   "op": "CALL",
+   "f": "quot",
+   "n": 4
+  },
+  {
+   "op": "COPY",
+   "a": 14,
+   "b": 0,
+   "c": 14
+  },
+  {
+   "op": "COPY",
+   "a": 0,
+   "b": 13,
+   "c": 0
+  },
+  {
+   "op": "COPY",
+   "a": 1,
+   "b": 14,
+   "c": 1
+  },
+  {
+   "op": "CALL",
+   "f": "mul",
+   "n": 2
+  },
+  {
+   "op": "COPY",
+   "a": 12,
+   "b": 0,
+   "c": 12
+  },
+  {
+   "op": "COPY",
+   "a": 0,
+   "b": 11,
+   "c": 0
+  },
+  {
+   "op": "COPY",
+   "a": 1,
+   "b": 12,
+   "c": 1
+  },
+  {
+   "op": "CALL",
+   "f": "minus",
+   "n": 2
+  },
+  {
+   "op": "RET"
+  },
+  {
+   "op": "COPY",
+   "a": 9,
+   "b": 0,
+   "c": 9
+  },
+  {
+   "op": "COPY",
+   "a": 10,
+   "b": 1,
+   "c": 10
+  },
+  {
+   "op": "SET",
+   "a": 11,
+   "m": 1
+  },
+  {
+   "op": "COPY",
+   "a": 12,
+   "b": 10,
+   "c": 12
+  },
+  {
+   "op": "COPY",
+   "a": 13,
+   "b": 11,
+   "c": 13
+  },
+  {
+   "op": "SUB",
+   "a": 13,
+   "b": 13,
+   "c": 12
+  },
+  {
+   "op": "JZ",
+   "a": 13,
+   "to": 113
+  },
+  {
+   "op": "COPY",
+   "a": 0,
+   "b": 9,
+   "c": 0
+  },
+  {
+   "op": "RET"
+  },
+  {
+   "op": "COPY",
+   "a": 12,
+   "b": 10,
+   "c": 12
+  },
+  {
+   "op": "COPY",
+   "a": 14,
+   "b": 9,
+   "c": 14
+  },
+  {
+   "op": "COPY",
+   "a": 15,
+   "b": 10,
+   "c": 15
+  },
+  {
+   "op": "COPY",
+   "a": 0,
+   "b": 14,
+   "c": 0
+  },
+  {
+   "op": "COPY",
+   "a": 1,
+   "b": 15,
+   "c": 1
+  },
+  {
+   "op": "CALL",
+   "f": "mod",
+   "n": 2
+  },
+  {
+   "op": "COPY",
+   "a": 13,
+   "b": 0,
+   "c": 13
+  },
+  {
+   "op": "COPY",
+   "a": 0,
+   "b": 12,
+   "c": 0
+  },
+  {
+   "op": "COPY",
+   "a": 1,
+   "b": 13,
+   "c": 1
+  },
+  {
+   "op": "CALL",
+   "f": "gcd",
+   "n": 2
+  },
+  {
+   "op": "RET"
+  },
+  {
+   "op": "COPY",
+   "a": 9,
+   "b": 0,
+   "c": 9
+  },
+  {
+   "op": "COPY",
+   "a": 10,
+   "b": 1,
+   "c": 10
+  },
+  {
+   "op": "COPY",
+   "a": 11,
+   "b": 9,
+   "c": 11
+  },
+  {
+   "op": "COPY",
+   "a": 12,
+   "b": 10,
+   "c": 12
+  },
+  {
+   "op": "COPY",
+   "a": 0,
+   "b": 11,
+   "c": 0
+  },
+  {
+   "op": "COPY",
+   "a": 1,
+   "b": 12,
+   "c": 1
+  },
+  {
+   "op": "CALL",
+   "f": "gcd",
+   "n": 2
+  },
+  {
+   "op": "RET"
+  }
+ ]
+};
+let spec = null, fmap = {}, machine = null, timer = null, running = false;
+
+function loadExample(){ document.getElementById('src').value = JSON.stringify(EXAMPLE_JSON); compile(); }
+
+document.getElementById('filepick').addEventListener('change', function(e){
+  const f = e.target.files[0]; if(!f) return;
+  const r = new FileReader();
+  r.onload = () => { document.getElementById('src').value = r.result; compile(); };
+  r.readAsText(f);
+});
+
+function compile(){
+  const err = document.getElementById('err');
+  err.textContent = '';
+  try {
+    spec = JSON.parse(document.getElementById('src').value);
+    fmap = {};
+    spec.functions.forEach(f => fmap[f.name] = f);
+    const total = spec.functions.reduce((s,f)=>s+(f.end-f.entry),0);
+    document.getElementById('loadinfo').textContent =
+      ' ok: формат ' + spec.format + ', K=' + spec.K + ', функций=' + spec.functions.length + ', инструкций=' + total;
+    renderStatic();
+    resetMachine();
+  } catch(e) { err.textContent = 'Ошибка разбора JSON: ' + e.message; }
+}
+
+function resetMachine(){
+  if(!spec) return;
+  const main = fmap[spec.main];
+  const base = 2*spec.K + 1;
+  const args = document.getElementById('args').value.split(',').map(s=>parseInt(s.trim(),10));
+  if(args.some(isNaN)) { document.getElementById('err').textContent = 'Аргументы — натуральные числа через запятую'; return; }
+  machine = { base, slots: new Array(base + main.D).fill(0), pc: main.entry, curD: main.D,
+              stack: [], steps: 0, halted: false, maxSteps: 2000000 };
+  args.slice(0, spec.K).forEach((v,i)=> machine.slots[i] = (v<0?0:v));
+  document.getElementById('result').textContent = '—';
+  stopRun(); render();
+}
+
+function step(){
+  if(!machine || machine.halted) return 'halted';
+  const m = machine;
+  if(m.pc >= spec.code.length){ m.halted = true; return 'pc-out'; }
+  const ins = spec.code[m.pc];
+  switch(ins.op){
+    case 'COPY': m.slots[ins.a] = m.slots[ins.b]; break;
+    case 'SET':  m.slots[ins.a] = ins.m; break;
+    case 'SUB':  m.slots[ins.a] = Math.max(0, m.slots[ins.b]-m.slots[ins.c]); break;
+    case 'ADD':  m.slots[ins.a] = m.slots[ins.b] + m.slots[ins.c]; break;
+    case 'JZ':
+      if(m.slots[ins.a] === 0){ m.pc = ins.to; break; }
+      m.pc++; break;
+    case 'CALL': {
+      const f = fmap[ins.f];
+      m.stack.push({ frame: m.slots.slice(m.base, m.base + m.curD), ret: m.pc + 1, D: m.curD });
+      m.curD = f.D;
+      m.slots = m.slots.slice(0, m.base).concat(new Array(f.D).fill(0));
+      m.pc = f.entry; break;
+    }
+    case 'RET':
+      if(m.stack.length === 0){ m.halted = true; m.pc = spec.HALT_MARK; return 'done'; }
+      const top = m.stack.pop();
+      m.curD = top.D;
+      m.slots = m.slots.slice(0, m.base).concat(top.frame);
+      m.pc = top.ret; break;
+    default:
+      document.getElementById('err').textContent = 'Неизвестный опкод: ' + ins.op;
+      m.halted = true; return 'err';
+  }
+  if(ins.op !== 'CALL' && ins.op !== 'RET' && ins.op !== 'JZ') m.pc++;
+  m.steps++;
+  if(m.steps > m.maxSteps){ m.halted = true; document.getElementById('err').textContent = 'Лимит шагов ('+m.maxSteps+')'; return 'limit'; }
+  return 'ok';
+}
+
+function fmtIns(i){
+  switch(i.op){
+    case 'COPY': return 'COPY ' + i.a + ' <- ' + i.b;
+    case 'SET':  return 'SET  ' + i.a + ' := ' + i.m;
+    case 'SUB':  return 'SUB  ' + i.a + ' := monus(' + i.b + ',' + i.c + ')';
+    case 'ADD':  return 'ADD  ' + i.a + ' := ' + i.b + ' + ' + i.c;
+    case 'JZ':   return '<span class="jz">JZ   if слот[' + i.a + ']==0 goto ' + i.to + '</span>';
+    case 'CALL': return '<span class="call">CALL ' + i.f + '(n=' + i.n + ')</span>';
+    case 'RET':  return '<span class="ret">RET</span>';
+    default: return i.op;
+  }
+}
+
+function renderStatic(){
+  document.getElementById('baseinfo').textContent = '2K+1 = ' + (2*spec.K+1);
+  document.getElementById('fmap').innerHTML = spec.functions.map(f =>
+    '<span class="call">' + f.name + '</span>: entry=' + f.entry + ' end=' + f.end + ' D=' + f.D + ' spill=[' + f.spill.join(',') + ']'
+  ).join('<br>');
+  let html = '';
+  spec.code.forEach((ins, idx) => {
+    html += '<div data-pc="' + idx + '"><span class="pc" style="display:none">' + String(idx).padStart(3) + '</span> ' +
+            String(idx).padStart(3) + '  ' + fmtIns(ins) + '</div>';
+  });
+  document.getElementById('codelist').innerHTML = html;
+}
+
+function render(){
+  if(!machine) return;
+  document.getElementById('pc').textContent = machine.pc === spec.HALT_MARK ? 'HALT' : machine.pc;
+  document.getElementById('steps').textContent = machine.steps;
+  document.getElementById('depth').textContent = machine.stack.length;
+  const ins = spec.code[machine.pc];
+  document.getElementById('curins').innerHTML = ins ? fmtIns(ins) : '(останов)';
+  if(machine.halted) document.getElementById('result').textContent =
+    machine.slots[0] + '  (шагов: ' + machine.steps + ')';
+  // слоты
+  const K = spec.K;
+  let cells = '<table class="slots"><tr>';
+  for(let i = 0; i < machine.slots.length; i++){
+    const cls = (i < K) ? 'glob' : (i >= machine.base ? 'cur' : '');
+    cells += '<th>' + i + '</th>';
+  }
+  cells += '</tr><tr>';
+  for(let i = 0; i < machine.slots.length; i++){
+    const cls = (i < K) ? 'glob' : (i >= machine.base ? 'cur' : (machine.slots[i]===0?'zero':''));
+    cells += '<td class="' + cls + '">' + machine.slots[i] + '</td>';
+  }
+  cells += '</tr></table>';
+  document.getElementById('slotstable').innerHTML = cells;
+  // стек
+  document.getElementById('stackview').innerHTML = machine.stack.length === 0 ? 'пусто' :
+    machine.stack.slice().reverse().map(e =>
+      'кадр D=' + e.D + ' [' + e.frame.join(',') + '] → возврат на pc=' + e.ret
+    ).join('<br>');
+  // подсветка pc
+  document.querySelectorAll('#codelist .pc').forEach(el => el.style.display='none');
+  const cur = document.querySelector('#codelist div[data-pc="' + machine.pc + '"] .pc');
+  if(cur){ cur.style.display='inline'; cur.parentNode.scrollIntoView({block:'nearest'}); }
+}
+
+function toggleRun(){
+  if(running) stopRun();
+  else {
+    running = true;
+    document.getElementById('runbtn').textContent = 'Пауза';
+    timer = setInterval(()=>{
+      for(let i=0;i<Math.max(1,Math.floor(document.getElementById('speed').value/6));i++){
+        const s = step();
+        if(s !== 'ok'){ stopRun(); break; }
+      }
+      render();
+    }, 50);
+  }
+}
+function stopRun(){
+  running = false;
+  if(timer) clearInterval(timer);
+  document.getElementById('runbtn').textContent = 'Запустить';
+}
+function doStep(){ stopRun(); step(); render(); }
+function doSteps100(){ stopRun(); for(let i=0;i<100;i++) if(step()!=='ok') break; render(); }
+
+document.getElementById('src').value = JSON.stringify(EXAMPLE_JSON);
+compile();
+</script>
+</body>
+</html>
