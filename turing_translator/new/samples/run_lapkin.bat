@@ -1,0 +1,1 @@
+python ../prcc.py %1.pr --lapkin --run 2 5
