@@ -1,0 +1,10 @@
+fn minus(a, b) {
+    ifz b {
+        return a
+    }
+    return minus(pred(a), pred(b))
+}
+
+fn main(a, b) {
+    return minus(a, b)
+}
