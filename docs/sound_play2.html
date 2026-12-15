@@ -1,0 +1,718 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Sound-машина + PR-редактор (офлайн)</title>
+<style>
+  :root { --mono: Consolas, "Courier New", monospace; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; margin: 0; background: #f6f7f9; color: #222; }
+  header { background: #2b3a55; color: #fff; padding: 10px 16px; }
+  header h1 { font-size: 17px; margin: 0 0 8px; }
+  .tab { background: #44546e; color: #dfe6f0; border: 0; padding: 7px 16px; margin-right: 6px;
+         border-radius: 6px 6px 0 0; cursor: pointer; font-size: 14px; }
+  .tab.active { background: #f6f7f9; color: #222; font-weight: 600; }
+  section { padding: 12px 16px; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+  button { background: #3563a7; color: #fff; border: 0; border-radius: 5px; padding: 6px 14px;
+           cursor: pointer; font-size: 13px; }
+  button:hover { background: #2b4f88; }
+  button:disabled { background: #9db2cf; cursor: default; }
+  button.secondary { background: #5b6b7f; }
+  input, select, textarea { font-size: 13px; padding: 4px 7px; border: 1px solid #b9c2ce; border-radius: 4px; }
+  textarea { font-family: var(--mono); }
+  #prSrc { width: 100%; height: 340px; font-size: 13px; line-height: 1.45; }
+  .out { background: #fff; border: 1px solid #d5dbe3; border-radius: 6px; padding: 8px 12px;
+         font-family: var(--mono); font-size: 13px; white-space: pre-wrap; }
+  .ok  { color: #1a7f37; }
+  .err { color: #b3261e; }
+  pre.json { max-height: 260px; overflow: auto; font-size: 12px; }
+  #fmap { font-family: var(--mono); font-size: 12px; margin-bottom: 8px; color: #444; }
+  .cols { display: flex; gap: 14px; align-items: flex-start; flex-wrap: wrap; }
+  .panel { background: #fff; border: 1px solid #d5dbe3; border-radius: 6px; padding: 8px; }
+  #codeList { height: 430px; overflow: auto; font-family: var(--mono); font-size: 12px; }
+  #codeList .fnhdr { background: #e8edf5; color: #2b3a55; font-weight: 600; padding: 2px 6px; margin-top: 2px; }
+  #codeList .ins { padding: 1px 6px; white-space: pre; }
+  #codeList .cur { background: #ffe9a8; outline: 1px solid #e0b93c; }
+  table.slots { border-collapse: collapse; font-family: var(--mono); font-size: 12px; }
+  table.slots td, table.slots th { border: 1px solid #ccd3dc; padding: 2px 7px; text-align: center; min-width: 34px; }
+  table.slots th { background: #eef1f6; font-weight: 600; }
+  td.spill  { background: #fff3c4; }
+  td.frame  { background: #d9f2e0; }
+  td.zero   { color: #aaa; }
+  #stackView { font-family: var(--mono); font-size: 12px; max-height: 220px; overflow: auto; }
+  .frameBox { border: 1px solid #c9d3df; border-radius: 5px; padding: 4px 8px; margin-bottom: 5px; }
+  .frameBox b { color: #2b3a55; }
+  #machStatus { font-family: var(--mono); font-size: 13px; }
+  small.dim { color: #777; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Sound-машина — офлайн-эмулятор (PR v0.2 + sound-v0.3)</h1>
+  <nav>
+    <button id="tabPr" class="tab active">PR-редактор</button>
+    <button id="tabMach" class="tab">Звук-машина</button>
+  </nav>
+</header>
+
+<!-- ================= ПАНЕЛЬ PR ================= -->
+<section id="panePr">
+  <div class="row">
+    <label>Пример: <select id="prExample"></select></label>
+    <label>Аргументы main: <input id="prArgs" size="10" value="12,16"></label>
+    <button id="prRun">Прогнать PR</button>
+    <button id="prCompile" class="secondary">Компилировать в sound</button>
+    <button id="toMachine" disabled>Открыть в звуке-машине →</button>
+  </div>
+  <textarea id="prSrc" spellcheck="false"></textarea>
+  <div id="prOut" class="out" style="margin-top:8px">Отредактируйте программу и нажмите «Прогнать PR» или «Компилировать в sound».</div>
+  <details id="jsonBox" style="margin-top:8px" hidden>
+    <summary>sound-JSON (можно скопировать или сохранить в файл)</summary>
+    <pre id="prJson" class="json"></pre>
+  </details>
+</section>
+
+<!-- ================= ПАНЕЛЬ МАШИНЫ ================= -->
+<section id="paneMach" hidden>
+  <div class="row">
+    <label>Аргументы main: <input id="machArgs" size="10" value="12,16"></label>
+    <button id="btnReset">⟳ Сброс</button>
+    <button id="btnStep">Шаг</button>
+    <button id="btnStep100">100 шагов</button>
+    <button id="btnRun">▶ Автопрогон</button>
+    <label>скорость <input id="speed" type="range" min="1" max="60" value="30" style="width:110px"></label>
+    <span id="machStatus"></span>
+  </div>
+  <div id="fmap"></div>
+  <div class="cols">
+    <div class="panel"><h3 style="margin:2px 0 6px;font-size:14px">Код</h3><div id="codeList"></div></div>
+    <div class="panel"><h3 style="margin:2px 0 6px;font-size:14px">Слоты</h3>
+      <table class="slots" id="slotTable"></table>
+      <h3 style="margin:10px 0 6px;font-size:14px">Стек кадров</h3>
+      <div id="stackView"><small class="dim">пусто (уровень main)</small></div>
+    </div>
+  </div>
+  <details style="margin-top:10px"><summary>Загрузить свой sound-JSON</summary>
+    <div class="row" style="margin-top:6px">
+      <textarea id="jsonIn" style="width:100%;height:120px"></textarea>
+      <button id="btnLoad">Загрузить</button>
+    </div>
+  </details>
+</section>
+
+<script>
+"use strict";
+// ================= примеры PR =================
+const EXAMPLES = {
+  "gcd (вариант Б)":
+`fn minus(a, b) {
+    ifz b {
+        return a
+    }
+    return minus(pred(a), pred(b))
+}
+
+fn mul(a, b) {
+    ifz a {
+        return 0
+    }
+    return b + mul(pred(a), b)
+}
+
+fn quot(a, b, c, q) {
+    ifz c {
+        return quot(a, b, b, q + 1)
+    }
+    ifz a {
+        return q
+    }
+    return quot(pred(a), b, pred(c), q)
+}
+
+fn mod(a, b) {
+    return minus(a, mul(b, quot(a, b, b, 0)))
+}
+
+fn gcd(a, b) {
+    ifz b {
+        return a
+    }
+    return gcd(b, mod(a, b))
+}
+
+fn main(a, b) {
+    return gcd(a, b)
+}`,
+  "mul":
+`fn mul(a, b) {
+    ifz a {
+        return 0
+    }
+    return b + mul(pred(a), b)
+}
+
+fn main(a, b) {
+    return mul(a, b)
+}`,
+  "fact":
+`fn mul(a, b) {
+    ifz a {
+        return 0
+    }
+    return b + mul(pred(a), b)
+}
+
+fn fact(n) {
+    ifz n {
+        return 1
+    }
+    return mul(n, fact(pred(n)))
+}
+
+fn main(n) {
+    return fact(n)
+}`,
+  "minus":
+`fn minus(a, b) {
+    ifz b {
+        return a
+    }
+    return minus(pred(a), pred(b))
+}
+
+fn main(a, b) {
+    return minus(a, b)
+}`,
+  "eq":
+`fn minus(a, b) {
+    ifz b {
+        return a
+    }
+    return minus(pred(a), pred(b))
+}
+
+fn eq(a, b) {
+    ifz a {
+        ifz b {
+            return 1
+        }
+        return 0
+    }
+    return eq(pred(a), pred(b))
+}
+
+fn main(a, b) {
+    return eq(a, b)
+}`,
+  "double":
+`fn double(n) {
+    return n + n
+}
+
+fn main(n) {
+    return double(n)
+}`,
+  "fib":
+`fn fib(n) {
+    ifz n {
+        return 0
+    }
+    ifz pred(n) {
+        return 1
+    }
+    return fib(pred(pred(n))) + fib(pred(n))
+}
+
+fn main(n) {
+    return fib(n)
+}`
+};
+
+// ================= токенизатор / парсер =================
+function tokenize(src) {
+  const toks = []; let i = 0; const n = src.length;
+  while (i < n) {
+    const c = src[i];
+    if (/\s/.test(c)) { i++; continue; }
+    if (/[A-Za-z_]/.test(c)) {
+      let j = i;
+      while (j < n && /[A-Za-z0-9_]/.test(src[j])) j++;
+      toks.push(["id", src.slice(i, j)]); i = j; continue;
+    }
+    if (/[0-9]/.test(c)) {
+      let j = i;
+      while (j < n && /[0-9]/.test(src[j])) j++;
+      toks.push(["num", parseInt(src.slice(i, j), 10)]); i = j; continue;
+    }
+    if ("(){},+-".includes(c)) { toks.push([c, c]); i++; continue; }
+    throw new Error("неизвестный символ «" + c + "» на позиции " + i);
+  }
+  toks.push(["eof", ""]);
+  return toks;
+}
+
+function Parser(toks) {
+  this.t = toks; this.i = 0;
+}
+Parser.prototype.peek = function () { return this.t[this.i]; };
+Parser.prototype.next = function () { return this.t[this.i++]; };
+Parser.prototype.expect = function (k) {
+  const tok = this.next();
+  if (tok[0] !== k) throw new Error("ожидалось «" + k + "», получено «" + tok[1] + "»");
+  return tok;
+};
+Parser.prototype.ident = function () { return this.expect("id")[1]; };
+Parser.prototype.parseProgram = function () {
+  const fns = [];
+  while (this.peek()[0] !== "eof") {
+    const tok = this.next();
+    if (tok[0] !== "id" || tok[1] !== "fn") throw new Error("ожидался «fn», получено «" + tok[1] + "»");
+    const name = this.ident();
+    this.expect("(");
+    const params = [];
+    if (this.peek()[0] === "id") {
+      params.push(this.ident());
+      while (this.peek()[0] === ",") { this.next(); params.push(this.ident()); }
+    }
+    this.expect(")"); this.expect("{");
+    const body = this.stmts();
+    this.expect("}");
+    fns.push({ name: name, params: params, body: body });
+  }
+  return fns;
+};
+Parser.prototype.stmts = function () {
+  const out = [];
+  while (this.peek()[0] === "id" && (this.peek()[1] === "ifz" || this.peek()[1] === "return")) {
+    if (this.peek()[1] === "ifz") {
+      this.next();
+      const e = this.expr();
+      this.expect("{");
+      const inner = this.stmts();
+      this.expect("}");
+      out.push(["ifz", e, inner]);
+    } else {
+      this.next();
+      out.push(["return", this.expr()]);
+    }
+  }
+  return out;
+};
+Parser.prototype.expr = function () {
+  let e = this.term();
+  while (this.peek()[0] === "+" || this.peek()[0] === "-") {
+    const op = this.next()[0];
+    e = ["bin", op, e, this.term()];
+  }
+  return e;
+};
+Parser.prototype.term = function () {
+  const tok = this.next();
+  if (tok[0] === "num") return ["num", tok[1]];
+  if (tok[0] === "id") {
+    const name = tok[1];
+    if (this.peek()[0] === "(") {
+      this.next();
+      const args = [];
+      if (this.peek()[0] !== ")") {
+        args.push(this.expr());
+        while (this.peek()[0] === ",") { this.next(); args.push(this.expr()); }
+      }
+      this.expect(")");
+      return ["call", name, args];
+    }
+    return ["var", name];
+  }
+  throw new Error("неожиданный токен «" + tok[1] + "» в выражении");
+};
+function parseProgram(src) { return new Parser(tokenize(src)).parseProgram(); }
+
+// ================= эталонный интерпретатор PR (уровень oracle) =================
+class RetExc { constructor(v) { this.v = v; } }
+function runPr(src, args, maxSteps, maxDepth) {
+  maxSteps = maxSteps || 500000; maxDepth = maxDepth || 10000;
+  const fns = {};
+  parseProgram(src).forEach(f => fns[f.name] = f);
+  if (!fns.main) throw new Error("нет функции main");
+  let steps = 0, maxSeen = 0;
+  function call(name, vals, depth) {
+    steps++; maxSeen = Math.max(maxSeen, depth);
+    if (depth > maxDepth) throw new Error("глубина стека > " + maxDepth);
+    if (steps > maxSteps) throw new Error("лимит шагов PR (" + maxSteps + ")");
+    const f = fns[name];
+    if (!f) throw new Error("неизвестная функция " + name);
+    if (vals.length !== f.params.length)
+      throw new Error("арность " + name + ": ожидалось " + f.params.length + ", получено " + vals.length);
+    const env = {};
+    f.params.forEach((p, i) => env[p] = vals[i]);
+    function ev(e) {
+      steps++;
+      if (steps > maxSteps) throw new Error("лимит шагов PR (" + maxSteps + ")");
+      const k = e[0];
+      if (k === "num") return e[1];
+      if (k === "var") {
+        if (e[1] in env) return env[e[1]];
+        throw new Error("неизвестная переменная «" + e[1] + "» в " + name);
+      }
+      if (k === "call") {
+        const a = e[2].map(ev);
+        if (e[1] === "pred") return Math.max(0, a[0] - 1);
+        if (e[1] === "add")  return a[0] + a[1];
+        if (e[1] === "sub")  return Math.max(0, a[0] - a[1]);
+        return call(e[1], a, depth + 1);
+      }
+      if (k === "bin") {
+        const x = ev(e[2]), y = ev(e[3]);
+        return e[1] === "+" ? x + y : Math.max(0, x - y);
+      }
+    }
+    function body(stmts) {
+      for (const s of stmts) {
+        if (s[0] === "return") throw new RetExc(ev(s[1]));
+        if (s[0] === "ifz" && ev(s[1]) === 0) body(s[2]);
+      }
+    }
+    try { body(f.body); } catch (r) { if (r instanceof RetExc) return r.v; throw r; }
+    throw new Error(name + ": нет return по всем путям");
+  }
+  const v = call("main", args, 1);
+  return { value: v, steps: steps, maxDepth: maxSeen };
+}
+
+// ================= компилятор PR -> sound-v0.3 =================
+function compilePr(src) {
+  const fns = parseProgram(src);
+  const fmap = {};
+  fns.forEach(f => fmap[f.name] = f);
+  if (!fmap.main) throw new Error("нет функции main");
+  function check(e, fname) {
+    if (e[0] === "call") {
+      const nm = e[1];
+      if (nm === "pred") { if (e[2].length !== 1) throw new Error("pred: 1 аргумент"); }
+      else if (nm === "add" || nm === "sub") { if (e[2].length !== 2) throw new Error(nm + ": 2 аргумента"); }
+      else if (fmap[nm]) {
+        if (e[2].length !== fmap[nm].params.length)
+          throw new Error("арность " + nm + ": ожидалось " + fmap[nm].params.length + ", получено " + e[2].length);
+      } else throw new Error("неизвестная функция «" + nm + "» (в " + fname + ")");
+      e[2].forEach(x => check(x, fname));
+    } else if (e[0] === "bin") { check(e[2], fname); check(e[3], fname); }
+  }
+  function walk(stmts, fname) {
+    for (const s of stmts) { check(s[1], fname); if (s[0] === "ifz") walk(s[2], fname); }
+  }
+  fns.forEach(f => walk(f.body, f.name));
+
+  const units = [], patches = [];
+  for (let fi = 0; fi < fns.length; fi++) {
+    const f = fns[fi];
+    const code = []; let ntemp = 0;
+    const base = 9 + f.params.length;
+    const emit = ins => { code.push(ins); return code.length - 1; };
+    const nt = () => base + (ntemp++);
+    const sm = {};
+    f.params.forEach((p, i) => sm[p] = 9 + i);
+    f.params.forEach((p, i) => emit({ op: "COPY", a: 9 + i, b: i, c: i }));
+    function ev(e) {
+      const k = e[0];
+      if (k === "num") { const t = nt(); emit({ op: "SET", a: t, m: e[1] }); return t; }
+      if (k === "var") { const t = nt(); emit({ op: "COPY", a: t, b: sm[e[1]], c: sm[e[1]] }); return t; }
+      if (k === "bin") {
+        const a1 = ev(e[2]), a2 = ev(e[3]), t = nt();
+        emit({ op: e[1] === "+" ? "ADD" : "SUB", a: t, b: a1, c: a2 }); return t;
+      }
+      if (k === "call") {
+        const nm = e[1];
+        if (nm === "pred") {
+          const a1 = ev(e[2][0]), one = nt(), t = nt();
+          emit({ op: "SET", a: one, m: 1 });
+          emit({ op: "SUB", a: t, b: a1, c: one });
+          return t;
+        }
+        if (nm === "add" || nm === "sub") {
+          const a1 = ev(e[2][0]), a2 = ev(e[2][1]), t = nt();
+          emit({ op: nm === "add" ? "ADD" : "SUB", a: t, b: a1, c: a2 }); return t;
+        }
+        const temps = e[2].map(ev);
+        temps.forEach((ts, i) => emit({ op: "COPY", a: i, b: ts, c: ts }));
+        emit({ op: "CALL", f: nm, n: e[2].length });
+        const t = nt(); emit({ op: "COPY", a: t, b: 0, c: 0 }); return t;
+      }
+    }
+    function gen(stmts) {
+      for (const s of stmts) {
+        if (s[0] === "return") {
+          const t = ev(s[1]);
+          emit({ op: "COPY", a: 0, b: t, c: t });
+          emit({ op: "RET" });
+        } else {
+          const c = ev(s[1]), flag = nt();
+          emit({ op: "SET", a: flag, m: 1 });
+          emit({ op: "SUB", a: flag, b: flag, c: c });
+          const jz = emit({ op: "JZ", a: flag, to: -1 });
+          gen(s[2]);
+          patches.push([fi, jz, code.length]);
+        }
+      }
+    }
+    gen(f.body);
+    units.push({ name: f.name, arity: f.params.length, D: base + ntemp,
+                 spill: f.params.map((p, i) => i), code: code });
+  }
+  let pos = 0; const functions = [], codeAll = [];
+  units.forEach(u => {
+    u.entry = pos; pos += u.code.length; u.end = pos;
+    functions.push({ name: u.name, arity: u.arity, entry: u.entry, end: u.end,
+                     D: u.D, spill: u.spill, vars: {}, one: null });
+    u.code.forEach(ins => codeAll.push(ins));
+  });
+  patches.forEach(p => {
+    const u = units[p[0]];
+    codeAll[u.entry + p[1]].to = u.entry + p[2];
+  });
+  return { format: "sound-v0.3", K: 4, main: "main", HALT_MARK: codeAll.length,
+           functions: functions, code: codeAll };
+}
+
+// ================= звук-машина =================
+let M = null;           // состояние машины
+let timer = null;       // автопрогон
+const MAX_RUN = 2000000;
+
+function decode(ins) {
+  switch (ins.op) {
+    case "COPY": return "COPY  s" + ins.a + " <- s" + ins.b;
+    case "SET":  return "SET   s" + ins.a + " <- " + ins.m;
+    case "SUB":  return "SUB   s" + ins.a + " <- s" + ins.b + " -| s" + ins.c;
+    case "ADD":  return "ADD   s" + ins.a + " <- s" + ins.b + " + s" + ins.c;
+    case "JZ":   return "JZ    s" + ins.a + " == 0 -> " + ins.to;
+    case "CALL": return "CALL  " + ins.f + "/" + ins.n;
+    case "RET":  return "RET";
+  }
+  return JSON.stringify(ins);
+}
+function fnAt(prog, pc) {
+  for (const f of prog.functions) if (pc >= f.entry && pc < f.end) return f;
+  return null;
+}
+function machineLoad(prog) {
+  M = { prog: prog, slots: new Array(600).fill(0), stack: [], pc: null, f: null,
+        steps: 0, done: false, result: null };
+  machineReset();
+}
+function machineReset() {
+  if (!M) return;
+  stopRun();
+  const fmap = {};
+  M.prog.functions.forEach(f => fmap[f.name] = f);
+  const args = parseArgs(document.getElementById("machArgs").value);
+  M.slots.fill(0);
+  args.forEach((a, i) => M.slots[i] = a);
+  M.f = fmap[M.prog.main];
+  if (!M.f) { setStatus("в JSON нет функции main", true); return; }
+  M.pc = M.f.entry; M.stack = []; M.steps = 0; M.done = false; M.result = null;
+  setStatus("готов: main(" + args.join(", ") + ")");
+  render();
+}
+function parseArgs(s) {
+  return s.split(",").map(x => x.trim()).filter(x => x !== "").map(Number)
+          .map(x => (isNaN(x) || x < 0 ? 0 : Math.floor(x)));
+}
+function machineStep() {
+  if (!M || M.done) return false;
+  if (M.pc === M.prog.HALT_MARK) { M.done = true; M.result = M.slots[0]; render(); return false; }
+  const ins = M.prog.code[M.pc];
+  if (!ins) { M.done = true; setStatus("pc вне кода: " + M.pc, true); return false; }
+  const s = M.slots, op = ins.op;
+  M.steps++;
+  switch (op) {
+    case "COPY": s[ins.a] = s[ins.b]; M.pc++; break;
+    case "SET":  s[ins.a] = ins.m; M.pc++; break;
+    case "SUB":  s[ins.a] = Math.max(0, s[ins.b] - s[ins.c]); M.pc++; break;
+    case "ADD":  s[ins.a] = s[ins.b] + s[ins.c]; M.pc++; break;
+    case "JZ":   M.pc = (s[ins.a] === 0) ? ins.to : M.pc + 1; break;
+    case "CALL": {
+      const g = M.prog.functions.find(f => f.name === ins.f);
+      if (!g) { M.done = true; setStatus("нет функции " + ins.f, true); return false; }
+      const frame = s.slice(9, 9 + M.f.D);
+      M.stack.push({ frame: frame, ret: M.pc + 1, f: M.f });
+      for (let k = 9; k < 9 + g.D; k++) s[k] = 0;
+      M.f = g; M.pc = g.entry; break;
+    }
+    case "RET":
+      if (M.stack.length) {
+        const fr = M.stack.pop();
+        fr.frame.forEach((v, i) => M.slots[9 + i] = v);
+        M.f = fr.f; M.pc = fr.ret;
+      } else {
+        M.done = true; M.result = s[0];
+      }
+      break;
+  }
+  if (M.steps >= MAX_RUN) { M.done = true; setStatus("лимит " + MAX_RUN + " шагов", true); return false; }
+  return true;
+}
+function fnOfPc(pc) { return fnAt(M.prog, pc); }
+function setStatus(msg, isErr) {
+  const el = document.getElementById("machStatus");
+  el.textContent = msg;
+  el.className = isErr ? "err" : "ok";
+}
+function render() {
+  if (!M) return;
+  const prog = M.prog, maxD = Math.max.apply(null, prog.functions.map(f => f.D));
+  const nSlots = 9 + maxD;
+  // fmap
+  document.getElementById("fmap").textContent =
+    prog.functions.map(f => f.name + ": entry=" + f.entry + " end=" + f.end +
+      " D=" + f.D + " spill=[" + f.spill.join(",") + "]").join("   |   ");
+  // код
+  const cl = document.getElementById("codeList");
+  if (!cl.dataset.built || cl.dataset.prog !== JSON.stringify(prog.functions.map(f => f.name + f.entry))) {
+    cl.dataset.built = "1";
+    cl.dataset.prog = JSON.stringify(prog.functions.map(f => f.name + f.entry));
+    let html = "";
+    prog.functions.forEach(f => {
+      html += "<div class='fnhdr'>fn " + f.name + "  (arity=" + f.arity + ", D=" + f.D + ")  [" + f.entry + ".." + f.end + ")</div>";
+      for (let i = f.entry; i < f.end; i++)
+        html += "<div class='ins' data-pc='" + i + "'>" + String(i).padStart(3) + "  " + decode(prog.code[i]) + "</div>";
+    });
+    cl.innerHTML = html;
+  }
+  cl.querySelectorAll(".cur").forEach(e => e.classList.remove("cur"));
+  const cur = cl.querySelector(".ins[data-pc='" + M.pc + "']");
+  if (cur) { cur.classList.add("cur"); if (cur.scrollIntoView) cur.scrollIntoView({ block: "nearest" }); }
+  // слоты
+  const st = document.getElementById("slotTable");
+  let rows = "<tr><th></th>";
+  for (let i = 0; i < nSlots; i++) rows += "<th>" + i + "</th>";
+  rows += "</tr><tr><th>зн.</th>";
+  for (let i = 0; i < nSlots; i++) {
+    let cls = "";
+    if (i < 4) cls = "spill";
+    else if (i >= 9 && i < 9 + M.f.D) cls = "frame";
+    if (M.slots[i] === 0) cls += " zero";
+    rows += "<td class='" + cls + "'>" + M.slots[i] + "</td>";
+  }
+  rows += "</tr>";
+  st.innerHTML = rows;
+  // стек
+  const sv = document.getElementById("stackView");
+  if (!M.stack.length) sv.innerHTML = "<small class='dim'>пусто (уровень main)</small>";
+  else {
+    let h = "";
+    for (let i = M.stack.length - 1; i >= 0; i--) {
+      const fr = M.stack[i];
+      h += "<div class='frameBox'><b>кадр #" + i + ": " + fr.f.name + "</b>  D=" + fr.f.D +
+           "  возврат -> pc=" + fr.ret + "<br>s9..: [" + fr.frame.join(", ") + "]</div>";
+    }
+    sv.innerHTML = h;
+  }
+  // статус
+  if (M.done) setStatus("останов: шагов " + M.steps + ", результат = " + M.result, false);
+  else setStatus("шагов " + M.steps + "  |  pc=" + M.pc + " (" + (M.f ? M.f.name : "?") + ")  |  глубина стека " + M.stack.length, false);
+}
+function stopRun() {
+  if (timer) { clearInterval(timer); timer = null; }
+  const b = document.getElementById("btnRun");
+  if (b) { b.textContent = "▶ Автопрогон"; }
+}
+function toggleRun() {
+  if (timer) { stopRun(); return; }
+  if (!M || M.done) return;
+  const speed = +document.getElementById("speed").value;
+  document.getElementById("btnRun").textContent = "⏸ Пауза";
+  timer = setInterval(() => {
+    let alive = true;
+    for (let k = 0; k < speed * 10 && alive; k++) alive = machineStep();
+    render();
+    if (!alive) stopRun();
+  }, 40);
+}
+
+// ================= интерфейс =================
+function $(id) { return document.getElementById(id); }
+function esc(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;"); }
+
+function switchTab(name) {
+  $("panePr").hidden = name !== "pr";
+  $("paneMach").hidden = name !== "mach";
+  $("tabPr").classList.toggle("active", name === "pr");
+  $("tabMach").classList.toggle("active", name === "mach");
+}
+$("tabPr").onclick = () => switchTab("pr");
+$("tabMach").onclick = () => switchTab("mach");
+
+// выпадающий список примеров
+const sel = $("prExample");
+Object.keys(EXAMPLES).forEach(k => {
+  const o = document.createElement("option"); o.value = k; o.textContent = k; sel.appendChild(o);
+});
+sel.onchange = () => { $("prSrc").value = EXAMPLES[sel.value]; $("prOut").textContent = "пример заменён — можно прогонять"; };
+$("prSrc").value = EXAMPLES["gcd (вариант Б)"];
+
+function prArgsList() { return parseArgs($("prArgs").value); }
+
+$("prRun").onclick = () => {
+  const out = $("prOut");
+  try {
+    const r = runPr($("prSrc").value, prArgsList());
+    out.innerHTML = "<span class='ok'>[ok]</span> main(" + prArgsList().join(", ") + ") = <b>" + r.value +
+      "</b>   шагов PR: " + r.steps + ", макс. глубина стека: " + r.maxDepth;
+  } catch (e) {
+    out.innerHTML = "<span class='err'>pr: ошибка: " + esc(e.message) + "</span>";
+  }
+};
+
+let compiledJson = null;
+$("prCompile").onclick = () => {
+  const out = $("prOut");
+  try {
+    compiledJson = compilePr($("prSrc").value);
+    let h = "<span class='ok'>компиляция ok: " + compiledJson.functions.length + " функций, инструкций: " +
+            compiledJson.code.length + ", HALT_MARK=" + compiledJson.HALT_MARK + "</span>\n";
+    compiledJson.functions.forEach(f => {
+      h += "  fn " + f.name.padEnd(8) + " arity=" + f.arity + " D=" + f.D + "  [" + f.entry + ".." + f.end + ")\n";
+    });
+    out.innerHTML = h;
+    $("prJson").textContent = JSON.stringify(compiledJson, null, 1);
+    $("jsonBox").hidden = false;
+    $("toMachine").disabled = false;
+  } catch (e) {
+    out.innerHTML = "<span class='err'>компиляция: " + esc(e.message) + "</span>";
+    $("toMachine").disabled = true;
+  }
+};
+
+$("toMachine").onclick = () => {
+  if (!compiledJson) return;
+  machineLoad(JSON.parse(JSON.stringify(compiledJson)));
+  $("machArgs").value = $("prArgs").value;
+  machineReset();
+  switchTab("mach");
+};
+
+$("btnReset").onclick = () => machineReset();
+$("btnStep").onclick = () => { stopRun(); if (M) { machineStep(); render(); } };
+$("btnStep100").onclick = () => {
+  stopRun();
+  if (!M) return;
+  let alive = true;
+  for (let k = 0; k < 100 && alive; k++) alive = machineStep();
+  render();
+};
+$("btnRun").onclick = () => toggleRun();
+$("speed").oninput = () => {
+  if (timer) { stopRun(); toggleRun(); }
+};
+$("btnLoad").onclick = () => {
+  try {
+    const prog = JSON.parse($("jsonIn").value);
+    if (!prog.code || !prog.functions) throw new Error("нет полей code/functions");
+    machineLoad(prog);
+    machineReset();
+  } catch (e) { setStatus("JSON: " + e.message, true); }
+};
+</script>
+</body>
+</html>
