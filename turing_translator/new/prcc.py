@@ -40,7 +40,7 @@ from sound_init import build_input_tape
 from sound_stack import (run_steps, HALT_STATES, ACCEPT_STATE, ERROR_STATE,
                          BLANK)
 
-MAX_STEPS = 3_000_000
+MAX_STEPS = 6_000_000
 
 
 class CompileFail(Exception):
