@@ -1,0 +1,20 @@
+fn minus(a, b) {
+    ifz b {
+        return a
+    }
+    return minus(pred(a), pred(b))
+}
+
+fn eq(a, b) {
+    ifz a {
+        ifz b {
+            return 1
+        }
+        return 0
+    }
+    return eq(pred(a), pred(b))
+}
+
+fn main(a, b) {
+    return eq(a, b)
+}
